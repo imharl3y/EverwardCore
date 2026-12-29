@@ -15,9 +15,9 @@ By default `worldserver --gateway-save ID QUEUE` reads the host's version 6 appl
 
 The original graphical client still requires the host's Python account login, startup, company lookup, HTTP endpoints and game transport. The standalone C++ gateway serves a local application queue. It cannot accept the client's network connection directly.
 
-The normal local login issues a token. The host's standalone launcher owns the game lease and heartbeat. Account activity, rate limits and playtime use the regular account database. The preview does not create accounts, transfer ownership or change client configuration. The C++ child reads the token once over its inherited pipe, verifies ownership and rechecks authorization at each response. It opens no network listener.
+The normal local login issues a token. The host's standalone launcher owns the game lease and heartbeat. In split mode, account activity, rate limits and playtime use `everward_auth`. The Python baseline keeps its SQLite accounts. Sign in again after migration. Password changes and playtime diverge after the split. The preview does not create accounts, transfer ownership or change client configuration. The C++ child reads the token once over its inherited pipe, verifies ownership and rechecks authorization at each response. It opens no network listener.
 
-The host's existing standalone gateway connects through its RuntimeLink queue to the C++ world. The adapter checks the owner, lease, character and activation. Each launch creates a fresh SQLite queue and clears old requests. The C++ server verifies the existing schema without applying upgrades. Entry, the 30 Hz clock, player position, ground contact, collision, vitals and nearby actors run in C++. A destination steers the character horizontally. Terrain determines height. The 8 m/s speed cap and destination bounds are preview limits. Differences from the client's movement prediction can trigger position corrections.
+The host's existing standalone gateway connects through its RuntimeLink queue to the C++ world. The adapter checks the owner, lease, character and activation. Each launch creates a fresh SQLite queue and clears old requests. The C++ server verifies the existing schema without applying upgrades. Entry, the 30 Hz clock, player position, ground contact, collision, vitals and nearby actors run in C++. A destination steers the character horizontally. Terrain determines height. The 8 m/s on-foot cap and destination bounds are preview limits. A mounted character uses a bounded session speed and the same collision checks. Differences from the client's movement prediction can trigger position corrections.
 
 When a level movement request reaches a steep drop without mesh support, tracking stops at the lip and the native view marks `motion.edgeHeld`. Repeated reports for at least half a second can reconcile to a supported landing across a shallow cut. The server checks distance, elapsed time, elevation and full body clearance. This is a preview recovery policy. The missing deck still has no collision surface, so stopping midway or leaving the path can still trigger a correction. Jumping and tracking down to lower ground use gravity.
 
@@ -25,7 +25,25 @@ When a level movement request reaches a steep drop without mesh support, trackin
 
 Use `.help`, `.gps` or `.server info` in chat. Moderators can also use `.debug position`, `.debug collision` and `.debug combat`. An active GM or administrator can enter `.teleport login` to return to the session's original position or `.teleport windsward` to go to the named settlement. The server checks the active lease, permissions and ground support before moving the current character. Raw coordinates and targeting another player are unsupported. If the client closes, the next session starts at the saved position.
 
-The C++ gateway reads inventory display handles, loadouts and trade skill records from the private import. It checks identity, XP and coins against the native profile and computes level and attributes from native rules. Subsequent edits in either saved world do not sync. Home status comes from the profile copy. Territory discoveries and preferences use a separate local profile snapshot published after successful shutdown. This step is independent of the MySQL commit. Actor display metadata and animations are incomplete. Combat commands, respawning, recall, storage, quests and other gameplay writes still need client integration.
+## Client coverage
+
+This describes the version 6 application queue. The executable tests exercise the requests and responses. Rendering, animation timing, menu behavior and camera lock need a separate test in the original client.
+
+| Area | Native path | Important limits |
+| --- | --- | --- |
+| Characters | Rebuild inventory, equipped gear, attributes, mastery, coins and skills from the native save. Reuse private display metadata by item identity. | The host still selects existing imported characters. Secondary gear set editing is incomplete. |
+| Combat | Wield, engage, melee swings, aimed direct casts, cooldowns, impacts, death, respawn and stamina-based defense | Basic ranged shots, sustained areas, many passive effects, buffs and healing abilities remain incomplete. See [combat coverage](../README.md). |
+| Exploration | Nearby actors, resources, discovery, check-in, camps, mount pace, shrine travel and inn recall | No complete water simulation, road model or verified full travel cost calculation. |
+| Items | Equip, move, lock, discard, instant health and mana potions, coin-only salvage and personal loot | Timed consumables, material salvage and extending a drop's lifetime on inspection remain open. |
+| Professions | Gather, cancel work, craft, first crafts, storage list and transfers by item or category with existing settlement bonuses | Verify first-open UI and labels in the client. Imported bonuses are read-only. |
+| Quests | NPC conversation, accept, track, abandon, complete, rewards, lore and chest cooldown queries | Faction missions, boards, cutscenes, chest rewards and some objective types remain open. |
+| Administration | Self-targeted recovery, item lookup, grants, removals, XP, level, currency, healing, attribute and cooldown resets | Use `.help` for the current role. The baseline dashboard controls the Python world. |
+
+Blocking uses the baseline's estimated forward arc and fallback guard cost when a rule is unavailable. Stamina and potion cooldowns are session-local. A process restart clears those timers. The gateway serves one active player and sends a full snapshot for each requested view.
+
+The host stages local rule data once per private queue. Generate `client-world.sqlite` with `python tools/client_world_rules.py RULES` in a prepared rules directory. Regenerate `mastery.sqlite` with `python tools/mastery_rules.py RULES/mastery.sqlite` to include rank costs. Use a fresh output directory or back up the old exports first. Keep these catalogs private.
+
+Preferences, home, lore and discoveries use a separate profile snapshot published on clean shutdown. This publication is independent of the MySQL transaction. World and profile backups should be taken together while offline.
 
 A forced shutdown can leave an `everward-*.sqlite` temporary queue beside the account database. Treat it as private data. Keep the launcher open while playing and let it finish cleanup.
 

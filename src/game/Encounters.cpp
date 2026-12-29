@@ -96,6 +96,7 @@ void Encounters::clearTarget(Id player) {
 }
 
 void Encounters::retire(Id id) {
+    stunned_.erase(id);
     auto& battle = combat_.battle_;
     auto& b = state_.active.at(id);
     if (b.mode != Intent::civilian) {
@@ -200,6 +201,7 @@ void Encounters::hit(Id target, Id source) {
 }
 
 void Encounters::kill(Id target, Id source) {
+    stunned_.erase(target);
     auto& e = combat_.battle_.enemies.at(target);
     change(target,state_.active.at(target),Intent::dead);
     int respawn = sources_.at(target).respawnTicks;
@@ -227,8 +229,21 @@ void Encounters::pickup(Id player, Id id) {
     combat_.emit_("loot.pickup","id="+to_string(player)+" bag="+to_string(id));
 }
 
+Encounters::Id Encounters::stagger(Id actor, int ticks) {
+    require(ticks>0 && ticks<=150 && state_.active.contains(actor) &&
+            combat_.battle_.enemies.contains(actor) && combat_.battle_.enemies.at(actor).health>0,
+            "Expected a living creature and an authored stagger duration");
+    auto& until=stunned_[actor];
+    until=std::max(until,combat_.after(ticks));
+    state_.active.at(actor).due=0;
+    paths_.erase(actor);
+    combat_.world_.setVelocity(actor,0,0,0);
+    return until;
+}
+
 void Encounters::tick() {
     auto now = combat_.after();
+    std::erase_if(stunned_,[&](auto const& p){return p.second<=now;});
     std::erase_if(state_.bags,[&](auto& pair){return pair.second.expires <= now;});
     if (state_.participants.empty()) return;
     if (centers_.empty() || now % 15 == 0) {
@@ -247,7 +262,8 @@ void Encounters::tick() {
     for (auto left = active.size(); left; --left) {
         if (it == active.end()) it = active.begin();
         auto& [id,b] = *it++;
-        if (b.mode != Intent::civilian) update(id,b,sources_.at(id),combat_.battle_.enemies.at(id));
+        if (b.mode != Intent::civilian && !stunned_.contains(id))
+            update(id,b,sources_.at(id),combat_.battle_.enemies.at(id));
     }
 }
 } // namespace everward

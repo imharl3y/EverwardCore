@@ -22,6 +22,7 @@ public:
     [[nodiscard]] std::vector<std::pair<std::uint32_t, std::string>>
         available(Character const&, std::uint32_t pool) const;
     void buy(Character&, std::uint32_t pool, std::uint32_t node) const;
+    int refund(Character&, std::uint32_t pool) const;
     void assign(Character&, std::uint32_t pool, int slot, std::uint32_t node) const;
     void award(Character&, std::uint32_t pool, int amount) const;
     [[nodiscard]] std::string ability(Character const&, std::uint32_t pool, int slot) const;
@@ -42,6 +43,7 @@ private:
     };
     std::map<int, std::uint32_t> weapons_;
     std::map<int, int> costs_;
+    std::map<int, int> refunds_;
     std::map<std::uint32_t, Pool> pools_;
     MasteryState const& state(Character const&, std::uint32_t pool) const;
 };

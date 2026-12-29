@@ -20,6 +20,7 @@ struct Resource {
 struct GatherPlan {
     int ticks{};
     std::string tool; // Equipped instance UUID, empty for hand gathering.
+    double seconds{}, efficiency{};
 };
 
 struct GatherResult {
@@ -27,6 +28,7 @@ struct GatherResult {
     int xp{};
     std::int64_t regrowTick{};
     std::string event, source;
+    std::map<int,int> items;
 };
 
 // The world thread owns reservations and depletion. Completion rechecks

@@ -22,6 +22,7 @@ public:
     [[nodiscard]] std::vector<Shed> nearby(Vec3 p, double radius = reach) const;
     [[nodiscard]] std::string const& name(std::string const& key) const;
     [[nodiscard]] std::map<std::string, Vec3> const& markers() const { return markers_; }
+    [[nodiscard]] EquipmentRules const& equipment() const { return equipment_; }
     void read(Character&, std::string const& storageJson) const;
     void validate(Character const&) const;
     void deposit(Character&, Vec3 p, std::string const& key, int slot, int count,

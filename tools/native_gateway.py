@@ -16,12 +16,72 @@ from server.social import Social
 VERSION = 6
 
 
+def stage_consumables(db, catalog, names):
+    """Bind instant health and mana effects only. Reject unsupported effects as a unit."""
+    from server import consumable_rules, gear_stats, local_items
+    rules = consumable_rules.consumables()
+    db.execute("""CREATE TABLE client_potions(definition INTEGER PRIMARY KEY, item TEXT,
+        cooldown_id TEXT, seconds REAL, shared TEXT, health REAL, percent REAL, mana REAL,
+        effects TEXT, shown TEXT, share REAL)""")
+    for _, _, num, _, _ in catalog:
+        rule = rules.get(names(num))
+        if not rule or rule.unsupported or rule.ends or not rule.effects:
+            continue
+        if any(e.duration or e.mana_rate or e.attributes or e.craft_bonus for e in rule.effects):
+            continue
+        amounts = [sum(getattr(e, k) for e in rule.effects) for k in ("health", "percent", "mana")]
+        if min(amounts) < 0 or not any(amounts):
+            continue
+        db.execute("INSERT INTO client_potions VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (num,rule.id,rule.cooldown_id,rule.cooldown,rule.shared,*amounts,
+                    json.dumps([e.id for e in rule.effects]),json.dumps([e.id for e in rule.effects if e.shown]),
+                    consumable_rules.SHARE))
+    db.execute("CREATE TABLE client_potion_perks(perk INTEGER,score INTEGER,part REAL,PRIMARY KEY(perk,score))")
+    for perk, (factor, scaling) in local_items._cooldown_perks().items():
+        db.executemany("INSERT INTO client_potion_perks VALUES(?,?,?)",
+                       ((perk,score,factor*gear_stats.scale(scaling,score)) for score in range(1001)))
+
+
+def stage_catalog(db):
+    """Stage only verified definitions and positive coin salvage rules for this private queue."""
+    from server import consumable_rules, gm_items, local_items, local_storage
+    import native_stamina
+    from client_lore import stage_lore
+    stage_lore(db,Path(__file__).resolve().parents[2]/"data/local/geometry/chests.json")
+    native_stamina.stage(db)
+    from server.local_combat import respawn_points
+    places = respawn_points(Path(__file__).resolve().parents[2]/"data/local/geometry/respawns.json")
+    db.execute("CREATE TABLE client_respawns(id INTEGER PRIMARY KEY,x REAL,y REAL,z REAL)")
+    db.executemany("INSERT INTO client_respawns VALUES(?,?,?,?)",
+                   ((key, p.x, p.y, p.z) for key, p in places.items()))
+    if not gm_items.warm():
+        return
+    catalog = gm_items._index(gm_items._catalog())
+    db.execute("CREATE TABLE client_catalog(definition INTEGER PRIMARY KEY, "
+               "name TEXT COLLATE NOCASE, normalized TEXT, priority INTEGER)")
+    db.executemany("INSERT INTO client_catalog VALUES(?,?,?,?)",
+                   ((num, name, key, order) for order, (_, _, num, name, key) in enumerate(catalog)))
+    salvage = consumable_rules.salvage()
+    names, classify = local_items._names(), local_storage.item_classes()
+    stage_consumables(db,catalog,names)
+    db.execute("CREATE TABLE client_salvage(definition INTEGER PRIMARY KEY, "
+               "coins INTEGER NOT NULL CHECK(coins>0), category TEXT COLLATE NOCASE)")
+    # A positive event payout alone cannot rule out an additional materials
+    # roll. Leave items with unresolved loot tables in the player's bag.
+    db.executemany("INSERT INTO client_salvage VALUES(?,?,?)",
+                   ((num, rule.coins, classify(num) if classify else None)
+                    for _, _, num, _, _ in catalog if (rule := salvage.get(names(num)))
+                    and not rule.refused and not rule.table and rule.coins > 0))
+
+
 def stage(queue, character):
     with closing(CharacterStore(str(queue))) as store:
         social = Social(store, local_only=True)
         with closing(social.db):
             company = social.company_view(character.uuid)
         with store.atomic():
+            if Path(queue).parent.resolve() == (Path(__file__).resolve().parents[2]/"data/local").resolve():
+                stage_catalog(store.db)
             return prepare_queue(store.db, character, company)
 
 

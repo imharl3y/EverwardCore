@@ -450,7 +450,7 @@ EnemyStats Damage::enemy(std::string const& base, int level, Character const& ch
 
 int Damage::hit(Character const& character, Levels const& levels, int slot, std::string const& base, int level,
                 std::string const& kind, double coefficient, std::string const& element,
-                double own, double target, bool critical) const {
+                double own, double target, bool critical, HitDetails* details) const {
     require(slot == 24 || slot == 25, "Invalid weapon slot");
     require(own > 0 && own <= 1 && target > 0 && target <= 1, "Invalid combat health fractions");
     auto const& item = lookup(character.inventory.worn,slot);
@@ -487,7 +487,9 @@ int Damage::hit(Character const& character, Levels const& levels, int slot, std:
     double mitigation = magic ? c.elemental : c.physical;
     double against = mitigation / (1 - mitigation) * std::pow(bounded(r.scores,level) / score, 1.2);
     double weak = c.weak.contains(strike.type) ? c.weak.at(strike.type) : 0;
-    return std::max(1, points(w.damage * steps * strike.coefficient * power * ((1 + weak) / (1 + against))));
+    double factor = (1 + weak) / (1 + against);
+    if (details) *details = {strike.type, factor, critical};
+    return std::max(1, points(w.damage * steps * strike.coefficient * power * factor));
 }
 
 } // namespace everward

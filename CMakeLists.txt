@@ -43,12 +43,17 @@ if(EVERWARD_MYSQL)
   target_include_directories(everward_database PRIVATE "${MYSQL_INCLUDE_DIR}")
   target_link_libraries(everward_database PRIVATE "${MYSQL_LIBRARY}")
   target_compile_definitions(everward_database PUBLIC EVERWARD_MYSQL)
+  target_include_directories(everward_common PRIVATE "${MYSQL_INCLUDE_DIR}")
+  target_link_libraries(everward_common PRIVATE "${MYSQL_LIBRARY}")
+  target_compile_definitions(everward_common PRIVATE EVERWARD_MYSQL)
 elseif(EVERWARD_MYSQL_TESTS)
   message(FATAL_ERROR "EVERWARD_MYSQL_TESTS requires EVERWARD_MYSQL")
 endif()
 
 add_executable(worldserver src/worldserver/Main.cpp src/worldserver/Snapshot.cpp src/worldserver/Characters.cpp
                src/worldserver/Session.cpp src/worldserver/Gateway.cpp src/worldserver/PreviewTravel.cpp
+               src/worldserver/ClientCombat.cpp src/worldserver/ClientInventory.cpp src/worldserver/ClientWorld.cpp
+               src/worldserver/ClientCraft.cpp src/worldserver/ClientQuests.cpp
                src/worldserver/TradeCommands.cpp src/worldserver/QuestCommands.cpp src/worldserver/QuestImport.cpp)
 target_link_libraries(worldserver PRIVATE everward_database everward_common)
 install(TARGETS worldserver RUNTIME DESTINATION bin)

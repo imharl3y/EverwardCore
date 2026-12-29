@@ -9,6 +9,7 @@ COPY tests tests
 COPY configs/worldserver.conf configs/
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DEVERWARD_MYSQL=ON -DEVERWARD_MYSQL_TESTS=ON \
     && cmake --build build -j 4 && cmake --install build --prefix /stage
+COPY tools/client_lore.py tools/
 CMD ["ctest", "--test-dir", "build", "--output-on-failure"]
 
 FROM debian:trixie-slim

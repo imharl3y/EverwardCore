@@ -495,7 +495,7 @@ int execute(int argc, char** argv) {
         return 0;
     }
     if (serving) return session(world,*combat,*trades,state,characters,number<CombatId>(argv[i]),
-                                queue,saving ? db.get() : nullptr);
+                                queue,saving ? db.get() : nullptr,quests.get());
     if (combat && (travel || action == "--move" || action == "--velocity" || action == "--despawn"))
         combat->requireAlive(number<CombatId>(argv[i]));
     if (trades && (travel || action == "--move" || action == "--velocity"))

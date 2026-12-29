@@ -12,6 +12,7 @@ class QuestCommands {
 public:
     QuestCommands(std::filesystem::path const&, World const&, Combat&, Trades&, Checkpoint&);
     void sync();
+    Dialogue& dialogue() { return dialogue_; }
     Quests& journal() { return quests_; }
     bool execute(Characters&, std::string_view action, std::span<char* const>);
     void report() const;

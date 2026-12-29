@@ -25,8 +25,18 @@ public:
     void hit(Id target, Id source);
     void kill(Id target, Id source);
     void clearTarget(Id player);
+    Id stagger(Id actor, int ticks);
+    Id stunned(Id actor) const {
+        auto it=stunned_.find(actor);
+        return it==stunned_.end() ? 0 : it->second;
+    }
     void pickup(Id player, Id bag);
     static std::string_view modeName(Intent);
+    Spawn const& source(Id actor) const { return sources_.at(actor); }
+    std::deque<Vec3> const* path(Id actor) const {
+        auto it = paths_.find(actor);
+        return it==paths_.end() ? nullptr : &it->second.steps;
+    }
 
 private:
     struct Path {
@@ -42,6 +52,7 @@ private:
     std::map<Id,Spawn> sources_;
     std::map<Id,Path> paths_;
     std::map<Id,Id> rejected_;
+    std::map<Id,Id> stunned_;
     std::map<Id,Vec3> centers_;
     Id lastPlanner_{};
     int searches_{};

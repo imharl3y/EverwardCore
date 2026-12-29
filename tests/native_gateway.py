@@ -16,6 +16,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import journal
 import physics
+import client_world_test
 
 
 def digest(key):
@@ -182,6 +183,7 @@ def test(exe, sql, root, mysql=False):
         assert save.read_bytes()==original
         return
 
+    client_world_test.exercise(root,run,ask,token,base,save)
     with run(second):
         assert "error" in ask("link-enter",base)
     with run(token):
@@ -202,6 +204,22 @@ def test(exe, sql, root, mysql=False):
         assert "error" in ask("exchange",dict(active,action="quit",value=None))
         home = ask("exchange",dict(active,action="home",value=None))["result"]
         assert home["inn"] is None and home["camp"] is None and home["recall_every"]==27000
+        def travel(action, value):
+            return ask("exchange",dict(active,action=action,value=value))
+        inn = dict(ref="C"*32, name="Seaside")
+        assert "error" in travel("check-in",dict(inn,name="x"*65))
+        assert travel("check-in",inn)["result"]["inn"]["position"]==[254,2,2]
+        camp = dict(ref="d"*32,position=[255,2,2])
+        for invalid in ([500,2,2],[254,2,15],[254,2,False]):
+            assert "error" in travel("camp",dict(camp,position=invalid))
+        homes=travel("camp",camp)["result"]
+        assert homes["camp"]["at"]==camp["position"] and homes["inn"]["ref"]=="c"*32
+        assert homes["camp"]["position"]==[254,2,2]
+        for invalid in (-1,0,False,"9",17.01):
+            assert "error" in travel("mount",invalid)
+        assert travel("mount",10.4)["result"]==dict(mounted=True,speed=10.4)
+        assert travel("mount",None)["result"]==dict(mounted=False,was=True)
+        assert not travel("mount",None)["result"]["was"]
         discover = dict(ref="a"*32,other="b"*32,territory=44,value=0)
         # Force the second write to fail. The first must be rolled back and
         # the same activation must still be able to make the discovery.
@@ -225,6 +243,11 @@ def test(exe, sql, root, mysql=False):
         def gm(command):
             return ask("exchange",dict(active,action="gm",value=command))
         assert "XYZ 255.00" in gm(".gps")["result"]["message"]
+        assert "error" in gm(".lookup item axe")
+        assert "error" in gm(".additem 7")
+        with closing(sqlite3.connect(queue)) as db, db:
+            db.execute("CREATE TABLE client_catalog(definition INTEGER PRIMARY KEY,name TEXT COLLATE NOCASE,normalized TEXT,priority INTEGER)")
+            db.execute("INSERT INTO client_catalog VALUES(7,'TestAxe','testaxe',0)")
         assert "teleport" not in gm(".help")["result"]["message"]
         assert "EverwardCore" in gm("/server info")["result"]["message"]
         assert "error" in gm(".debug position")
@@ -232,6 +255,15 @@ def test(exe, sql, root, mysql=False):
         with closing(sqlite3.connect(accounts)) as db, db:
             db.execute("UPDATE account_policy SET rank=2")
         assert "error" in teleport("unlisted")
+        assert gm(".lookup item axe")["result"]["message"]=="7 TestAxe"
+        assert gm(".lookup item axer")["result"]["message"]=="No matching items"
+        assert "Added" in gm(".additem 7")["result"]["message"]
+        assert "error" in gm(".removeitem 7 3")
+        assert "Removed" in gm(".removeitem TestAxe")["result"]["message"]
+        assert "error" in gm(".level 9000")
+        assert "Level 2" in gm(".level 2")["result"]["message"]
+        assert "Level 1" in gm(".level 1")["result"]["message"]
+        assert "error" in gm(".gold -50")
         assert "teleport" in gm(".commands")["result"]["message"]
         assert "grounded" in gm(".debug position")["result"]["message"]
         assert "floor" in gm(".debug collision")["result"]["message"]
@@ -246,6 +278,8 @@ def test(exe, sql, root, mysql=False):
         with closing(sqlite3.connect(accounts)) as db, db:
             db.execute("UPDATE account_policy SET rank=1")
         assert "error" in teleport("login")
+        assert "error" in gm(".level 2")
+        assert "error" in gm(".additem 7")
         pref = dict(character=1,lease=lease,name="autoTraversal",value=True)
         assert ask("preference",pref)=={"changed":True}
         assert ask("preference",pref)=={"changed":False}
@@ -295,6 +329,12 @@ def test(exe, sql, root, mysql=False):
         changed = save.read_bytes()
         ask("link-leave",dict(base,activation_id=entry["activation_id"]),wait=False)
     assert save.read_bytes()==changed
+    import client_combat
+    import client_inventory
+    import client_quests
+    client_combat.test(root,run,ask,base,token)
+    client_quests.test(root,run,ask,base,token)
+    client_inventory.test(root,run,ask,base,token)
 
 
 if __name__ == "__main__":

@@ -96,6 +96,12 @@ Mastery::Mastery(std::filesystem::path const& directory) {
         int cost = number(row, 1);
         check(cost && costs_.emplace(number(row, 0), cost).second);
     });
+    // Older exports lack respec prices. Never assume a missing price is free.
+    db.rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name='refunds'", [&](auto*) {
+        db.rows("SELECT rank,azoth FROM refunds", [&](auto* row) {
+            check(refunds_.emplace(number(row,0),number(row,1)).second);
+        });
+    });
     db.rows("SELECT definition,pool FROM weapons", [&](auto* row) {
         int definition = number(row, 0);
         auto pool = number<Id>(row, 1);
@@ -288,6 +294,18 @@ void Mastery::buy(Character& c, Id pool, Id node) const {
         auto slot = std::ranges::find(m.slots, 0u);
         if (slot != m.slots.end()) *slot = node;
     }
+}
+
+int Mastery::refund(Character& c, Id pool) const {
+    auto const& current = state(c,pool);
+    check(!current.bought.empty() && refunds_.contains(current.rank), "Mastery refund unavailable");
+    auto cost = refunds_.at(current.rank);
+    check(c.quests.azoth>=cost,"Insufficient Azoth");
+    auto& m = c.mastery.at(pool);
+    m.bought.clear();
+    m.slots = {};
+    c.quests.azoth -= cost;
+    return cost;
 }
 
 void Mastery::assign(Character& c, Id pool, int slot, Id node) const {

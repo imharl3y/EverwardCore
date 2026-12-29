@@ -20,6 +20,7 @@ public:
 
 private:
     std::filesystem::path path_;
+    bool split_{};
 };
 
 } // namespace everward

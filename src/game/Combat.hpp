@@ -13,6 +13,16 @@
 namespace everward {
 class Quests;
 
+// Feedback is transient. Numeric damage, targeting and contact timing are
+// still decided by the simulation, including when a hit lands in a later tick.
+struct CombatNotice {
+    CombatId player{}, enemy{};
+    double dealt{}, remaining{}, full{};
+    HitDetails details{};
+    std::string ability{};
+    bool incoming{};
+};
+
 // Commands run on the world thread. Only the checkpoint contains mutable
 // gameplay state, including strikes that cross a save boundary.
 class Combat {
@@ -25,8 +35,12 @@ public:
     void spawn(Entity const&, int level);
     void requireAlive(CombatId) const;
     void attack(CombatId actor, CombatId target, int slot, std::string const& kind);
+    void swing(CombatId actor, std::vector<CombatId> const& targets, int slot, std::string const& kind);
+    void observe(std::function<void(CombatNotice const&)> sink) { observer_=std::move(sink); }
+    void defend(std::function<bool(CombatId,CombatId)> guard) { defender_=std::move(guard); }
     void cast(CombatId actor, CombatId target, int slot, int index);
     void respawn(CombatId);
+    void respawn(CombatId, Vec3);
     int maximum(CombatId) const;
     int level(CombatId id) const { return levels_.level(characters_.at(id)); }
     void attach(Quests& quests) { quests_ = &quests; }
@@ -44,10 +58,13 @@ private:
     std::map<CombatId, Character>& characters_;
     Battle& battle_;
     Levels levels_;
+    std::function<bool(CombatId,CombatId)> defender_;
     Damage damage_;
     Mastery mastery_;
     Abilities abilities_;
     Events emit_;
+    std::function<void(CombatNotice const&)> observer_;
+    std::vector<std::pair<Impact,CombatNotice>> notices_;
     Quests* quests_{};
     // Recompute on import, character edits and XP awards, never per idle tick.
     std::map<CombatId,int> maxima_;
@@ -56,9 +73,9 @@ private:
     double distance(CombatId, CombatId) const;
     bool reachable(CombatId, CombatId, double reach) const;
     Item const& weapon(CombatId, int slot) const;
-    int roll(CombatId, Enemy const&, int slot, std::string const& kind, AbilityHit const&);
+    int roll(CombatId, Enemy const&, int slot, std::string const& kind, AbilityHit const&, HitDetails&);
     void resolve();
-    void strike(Impact const&);
+    void strike(Impact const&, CombatNotice = {});
     void retaliate(CombatId, Enemy&);
 };
 

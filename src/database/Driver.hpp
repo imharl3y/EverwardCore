@@ -23,6 +23,7 @@ struct Driver {
     virtual std::unique_ptr<Statement> prepare(char const* sql) = 0;
     virtual void verifyOwnership() = 0;
     virtual bool mysql() const = 0;
+    virtual void checkpoint(std::int64_t, std::int64_t, std::int64_t) {}
 };
 
 void checkTables(Rows const& tables);

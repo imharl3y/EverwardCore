@@ -17,6 +17,10 @@
 #include <chrono>
 #include <memory>
 #include <stdexcept>
+#include <cstdlib>
+#ifdef EVERWARD_MYSQL
+#include <mysql.h>
+#endif
 
 namespace everward {
 namespace {
@@ -72,11 +76,57 @@ Query prepare(Connection const& db, char const* sql) {
     require(rc == SQLITE_OK);
     return stmt;
 }
+
+#ifdef EVERWARD_MYSQL
+// One connection per simulation thread, using autocommit so a policy
+// change is visible on the next check. The world role cannot read salts
+// or password hashes. All token material stays in digest form in SQL.
+std::string hex(Digest const& bytes) {
+    static constexpr char digits[]="0123456789abcdef";
+    std::string result;
+    for (auto b:bytes) { result+=digits[b>>4]; result+=digits[b&15]; }
+    return result;
+}
+
+std::string lookup(std::string const& sql) {
+    thread_local std::unique_ptr<MYSQL,decltype(&mysql_close)> connection(nullptr,mysql_close);
+    if (!connection) {
+        auto setting=[](char const* key) {
+            auto value=std::getenv(key);
+            require(value && *value);
+            return value;
+        };
+        std::unique_ptr<MYSQL,decltype(&mysql_close)> local(mysql_init(nullptr),mysql_close);
+        auto port=std::stoul(setting("EVERWARD_MYSQL_PORT"));
+        unsigned seconds=4;
+        require(local && port>0 && port<=65535 &&
+            mysql_options(local.get(),MYSQL_OPT_CONNECT_TIMEOUT,&seconds)==0 &&
+            mysql_real_connect(local.get(),setting("EVERWARD_MYSQL_HOST"),setting("EVERWARD_MYSQL_USER"),
+                setting("EVERWARD_MYSQL_PASSWORD"),"everward_auth",static_cast<unsigned>(port),nullptr,0));
+        connection=std::move(local);
+    }
+    require(mysql_query(connection.get(),sql.c_str())==0);
+    std::unique_ptr<MYSQL_RES,decltype(&mysql_free_result)> rows(mysql_store_result(connection.get()),mysql_free_result);
+    require(rows && mysql_num_fields(rows.get())==1 && mysql_num_rows(rows.get())<=1);
+    auto row=mysql_fetch_row(rows.get());
+    return row && row[0] ? row[0] : "";
+}
+
+constexpr auto active=" AND p.banned=0 AND (p.suspended_until IS NULL OR p.suspended_until<=UNIX_TIMESTAMP()) "
+                      "AND t.expires_at>UNIX_TIMESTAMP() AND p.rank BETWEEN 0 AND 3";
+#endif
 } // namespace
 
 Accounts::Accounts(std::filesystem::path const& path) {
     require(!path.empty() && path.native().find(std::filesystem::path::value_type{}) == path.native().npos);
     path_ = std::filesystem::absolute(path);
+    if (auto flag=std::getenv("EVERWARD_MYSQL_SPLIT"); flag && std::string_view(flag)=="1") {
+#ifdef EVERWARD_MYSQL
+        split_=true;
+#else
+        require(false);
+#endif
+    }
 }
 
 void Accounts::requireOwner(std::string const& owner) const {
@@ -86,6 +136,15 @@ void Accounts::requireOwner(std::string const& owner) const {
 bool Accounts::leased(std::string_view sessionToken, std::string_view lease, int minimumRank) const {
     if (!identifier(lease,256)) return false;
     auto tokenHash = digest(sessionToken), leaseHash = digest(lease);
+#ifdef EVERWARD_MYSQL
+    if (split_) {
+        require(minimumRank>=0 && minimumRank<=3);
+        return lookup("SELECT 1 FROM game_leases g JOIN tokens t ON g.token=t.hash AND g.account=t.account "
+            "JOIN account_policy p ON p.account=g.account WHERE g.token=UNHEX('"+hex(tokenHash)+
+            "') AND g.lease=UNHEX('"+hex(leaseHash)+"') AND g.expires_at>UNIX_TIMESTAMP(NOW(6)) "
+            "AND p.rank>="+std::to_string(minimumRank)+active)=="1";
+    }
+#endif
     auto db = readOnly(path_);
     auto query = prepare(db, R"sql(
         SELECT g.expires_at FROM game_leases g JOIN tokens t ON g.token=t.hash AND g.account=t.account
@@ -108,6 +167,15 @@ bool Accounts::leased(std::string_view sessionToken, std::string_view lease, int
 
 std::string Accounts::binding(std::string const& owner) const {
     require(identifier(owner, 32));
+#ifdef EVERWARD_MYSQL
+    if (split_) {
+        // identifier() above admits only ASCII alphanumerics, '_' and '-'.
+        auto value=lookup("SELECT CONCAT(id,':',created_at) FROM accounts WHERE id>0 AND created_at>=0 AND "
+                          "BINARY owner='"+owner+"'");
+        require(!value.empty());
+        return value;
+    }
+#endif
     auto db = readOnly(path_);
     auto row = prepare(db, R"sql(
         SELECT a.id, a.created_at, (SELECT count(*) FROM accounts AS x WHERE x.id=a.id)
@@ -127,6 +195,14 @@ std::string Accounts::binding(std::string const& owner) const {
 
 std::string Accounts::authenticate(std::string_view sessionToken, bool requireAdmin) const {
     auto hash = digest(sessionToken);
+#ifdef EVERWARD_MYSQL
+    if (split_) {
+        auto owner=lookup("SELECT a.owner FROM accounts a JOIN tokens t ON t.account=a.id JOIN account_policy p "
+            "ON p.account=a.id WHERE t.hash=UNHEX('"+hex(hash)+"')"+active+(requireAdmin?" AND p.rank=3":""));
+        require(identifier(owner,32));
+        return owner;
+    }
+#endif
     // One fresh snapshot per check, so a revocation or policy change takes
     // effect on the next call. Join before filtering to reject ambiguous rows.
     auto db = readOnly(path_);

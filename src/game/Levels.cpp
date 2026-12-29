@@ -207,6 +207,19 @@ int Levels::level(Character const& c) const {
     return static_cast<int>(std::ranges::upper_bound(ranks_, c.xp, {}, &Rank::xp) - ranks_.begin());
 }
 
+void Levels::setLevel(Character& c, int displayed) const {
+    if (displayed<1 || static_cast<std::size_t>(displayed)>ranks_.size())
+        throw std::invalid_argument("Invalid level");
+    if (level(c)==displayed) return;
+    auto const& rank=ranks_[static_cast<std::size_t>(displayed-1)];
+    c.xp=rank.xp;
+    if (allocated(c)>rank.totalPoints) {
+        c.spent={};
+        c.reset=true;
+    }
+    validate(c);
+}
+
 int Levels::unspent(Character const& c) const {
     auto budget = ranks_[static_cast<std::size_t>(level(c) - 1)].totalPoints;
     return std::max(0, budget - allocated(c));

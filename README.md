@@ -1,6 +1,6 @@
 # EverwardCore 0.7
 
-EverwardCore is a standalone C++23 simulation. The C++ process listens on no network ports and needs no game client, packet captures or recordings. The existing launcher still uses the Python server. The two worlds have separate databases and progress never syncs between them.
+EverwardCore is a standalone C++23 simulation. The C++ process listens on no network ports and needs no game client, packet captures or recordings. The private desktop launcher defaults to the native simulation and offers a separate Python baseline. See [client coverage](docs/client-world.md#client-coverage) for the current limits. The two worlds have separate databases and progress never syncs between them.
 
 For a fresh clone, start with [Build from source](#build-from-source) or [Docker](#docker). The Windows launcher is included. Executables and private world data stay local.
 
@@ -281,7 +281,7 @@ $b = Join-Path $env:USERPROFILE ("nw-preserve-backups/core-" + (Get-Date -Format
 .\.venv-win\Scripts\python.exe -B EverwardCore/tools/baseline.py $b --rehearse
 ```
 
-The archive contains selected working source files, including untracked modules. Each SQLite snapshot is consistent individually. Writes between the two snapshots can span different moments. Keep the backup private because it includes account data. It excludes the installed client, external world assets and build environments. Rehearsal verifies a temporary extraction and database restores without launching or changing the existing service. To return to normal play, stop EverwardCore and use the usual launcher. No restore is necessary.
+The archive contains selected working source files, including untracked modules. Each SQLite snapshot is consistent individually. Writes between the two snapshots can span different moments. Keep the backup private because it includes account data. It excludes the installed client, external world assets and build environments. Rehearsal verifies a temporary extraction and database restores without launching or changing the existing service. To return to the baseline, close the game and the desktop launcher and run the private host’s `Play-Python.bat`. No restore is necessary.
 
 To import, use a closed, standalone world backup without SQLite sidecars and a fresh EverwardCore database. Run the following commands from the parent project with the backup path in `$b`.
 
@@ -311,7 +311,7 @@ ctest --test-dir build --output-on-failure
 ./build/worldserver --status
 ```
 
-For SQLite alone omit `-DEVERWARD_MYSQL=ON` and the MariaDB connector. For MySQL use a dedicated empty schema and a local config containing `backend=mysql` with no database line. Supply `EVERWARD_MYSQL_HOST`, `EVERWARD_MYSQL_USER`, `EVERWARD_MYSQL_PASSWORD` and `EVERWARD_MYSQL_DATABASE` through the environment. The optional `EVERWARD_MYSQL_PORT` defaults to 3306. Keep migration files immutable once applied. Add consecutive scripts in both dialects. MySQL DDL can commit separately, so make each DDL step repeatable.
+For SQLite alone omit `-DEVERWARD_MYSQL=ON` and the MariaDB connector. For MySQL use a dedicated empty schema and a local config containing `backend=mysql` with no database line. Supply `EVERWARD_MYSQL_HOST`, `EVERWARD_MYSQL_USER`, `EVERWARD_MYSQL_PASSWORD` and `EVERWARD_MYSQL_DATABASE` through the environment. The optional `EVERWARD_MYSQL_PORT` defaults to 3306. For the four-database layout, finish the [offline split](docs/mysql-world.md#split-an-existing-world) before enabling `EVERWARD_MYSQL_SPLIT=1`. Keep migration files immutable once applied. Add consecutive scripts in both dialects. MySQL DDL can commit separately, so make each DDL step repeatable.
 
 ## Docker
 

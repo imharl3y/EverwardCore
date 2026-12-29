@@ -4,6 +4,7 @@
 !src/**
 !tests/
 !tests/**
+!tools/client_lore.py
 !sql/
 !sql/**
 !configs/

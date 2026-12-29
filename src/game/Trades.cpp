@@ -17,7 +17,7 @@ FishPlan planned(WorkOrder const& j) { return {j.ticks,j.tool,j.definition,j.xp}
 
 Trades::Trades(World const& world, std::map<Id,Character>& characters, Battle& battle, Combat& combat,
                std::filesystem::path const& dir, Combat::Events emit)
-    : world_(world), characters_(characters), battle_(battle), combat_(combat), levels_(dir/"levels.json"),
+    : world_(world), characters_(characters), battle_(battle), combat_(combat), directory_(dir), levels_(dir/"levels.json"),
       skills_(dir), storage_(dir), gathering_(dir,world,battle), crafting_(dir), emit_(std::move(emit)) {
     if (std::filesystem::exists(dir/"fishing.sqlite")) fishing_.emplace(dir,world);
     sync();
@@ -62,7 +62,7 @@ void Trades::start(Id id, WorkOrder j) {
     emit_("trade.started","id="+to_string(id)+" ticks="+to_string(j.ticks)+" due="+to_string(j.due));
 }
 
-void Trades::gather(Id id, Id node) {
+GatherPlan Trades::gather(Id id, Id node) {
     combat_.requireAlive(id);
     combat_.encounters().requireParticipant(id);
     requireIdle(id);
@@ -70,6 +70,8 @@ void Trades::gather(Id id, Id node) {
     check(!reserved(node),"Resource already in use");
     auto p = gathering_.plan(characters_.at(id),node);
     start(id,{node,0,p.tool,{},false,0,0,0,0,p.ticks});
+    lastGather_.erase(id);
+    return p;
 }
 
 void Trades::fish(Id id, double x, double y) {
@@ -139,6 +141,7 @@ void Trades::finish(Id id, WorkOrder const& j) {
         battle_.work.depleted[j.node] = r.regrowTick;
         emit_("trade.gathered","id="+to_string(id)+" node="+to_string(j.node)+" xp="+to_string(r.xp)+
               " ready="+to_string(r.regrowTick));
+        lastGather_.insert_or_assign(id,std::move(r));
     }
 }
 

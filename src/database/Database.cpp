@@ -226,6 +226,7 @@ void Database::save(Checkpoint const& snapshot) {
     db::writeQuests(driver,impl_->saved,impl_->battle.questCatalog,snapshot);
     driver.prepare("UPDATE everward_world SET tick = ?, revision = ? WHERE singleton = 1")
         ->execute({static_cast<Integer>(snapshot.tick), revision + 1});
+    driver.checkpoint(static_cast<Integer>(snapshot.tick),revision+1,static_cast<Integer>(snapshot.entities.size()));
     writer.commit();
     impl_->saved.swap(next);
     impl_->battle = std::move(nextBattle);

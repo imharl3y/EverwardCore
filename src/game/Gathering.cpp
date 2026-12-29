@@ -237,7 +237,7 @@ struct Gathering::Catalog {
             auto& rates = bonuses.at(r.skill);
             speed += rates[std::min(std::size_t(rank),rates.size()-1)];
         }
-        return {std::max(1,static_cast<int>(std::ceil(r.seconds * hz / speed))),instance};
+        return {std::max(1,static_cast<int>(std::ceil(r.seconds * hz / speed))),instance,r.seconds,speed};
     }
 
     void visit(int key, int level, std::mt19937& rng, std::map<int,int>& totals) const {
@@ -325,7 +325,7 @@ GatherResult Gathering::finish(Character& c, Id id, std::string const& expectedT
     }
     c.inventory = std::move(next);
     auto& source = id >= carcass ? data.battle.enemies.at(spawnBase+(id-carcass)).base : r.name;
-    return {r.skill,r.xp,regrow,r.event,source};
+    return {r.skill,r.xp,regrow,r.event,source,std::move(totals)};
 }
 
 } // namespace everward

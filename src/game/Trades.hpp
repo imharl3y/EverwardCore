@@ -17,7 +17,12 @@ public:
     void tick();
     void requireIdle(CombatId) const;
     bool reserved(CombatId node) const;
-    void gather(CombatId, CombatId node);
+    GatherPlan gather(CombatId, CombatId node);
+    GatherResult const* lastGather(CombatId id) const {
+        auto it = lastGather_.find(id);
+        return it==lastGather_.end() ? nullptr : &it->second;
+    }
+    std::filesystem::path const& directory() const { return directory_; }
     void fish(CombatId, double x, double y);
     bool cancel(CombatId);
     CraftResult craft(CombatId, std::string const& station, std::uint32_t recipe, int quantity, std::vector<int> const&);
@@ -33,6 +38,8 @@ private:
     std::map<CombatId,Character>& characters_;
     Battle& battle_;
     Combat& combat_;
+    std::filesystem::path directory_;
+    std::map<CombatId,GatherResult> lastGather_;
     Levels levels_;
     TradeSkills skills_;
     Storage storage_;

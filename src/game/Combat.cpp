@@ -109,12 +109,12 @@ std::uint32_t Combat::pool(Id id, int slot) const {
     return key;
 }
 
-int Combat::roll(Id id, Enemy const& e, int slot, std::string const& kind, AbilityHit const& hit) {
+int Combat::roll(Id id, Enemy const& e, int slot, std::string const& kind, AbilityHit const& hit, HitDetails& details) {
     auto& c = characters_.at(id);
     double chance = damage_.criticalChance(weapon(id,slot),c,levels_);
     bool critical = std::bernoulli_distribution(chance)(random_);
     return damage_.hit(c,levels_,slot,e.base,e.level,kind,hit.coefficient,hit.element,
-        battle_.players.at(id).health/maximum(id),double(e.health)/damage_.enemyHealth(e.base,e.level),critical);
+        battle_.players.at(id).health/maximum(id),double(e.health)/damage_.enemyHealth(e.base,e.level),critical,&details);
 }
 
 void Combat::attack(Id id, Id target, int slot, std::string const& kind) {
@@ -125,10 +125,36 @@ void Combat::attack(Id id, Id target, int slot, std::string const& kind) {
     check(battle_.enemies.contains(target) && battle_.enemies.at(target).health, "Expected living enemy");
     check(reachable(id,target,damage_.reach()), "Target out of reach or obstructed");
     auto ready = after(damage_.cooldown(weapon(id,slot)));
-    auto amount = roll(id,battle_.enemies.at(target),slot,kind,{});
+    CombatNotice notice;
+    auto amount = roll(id,battle_.enemies.at(target),slot,kind,{},notice.details);
     Impact hit{id,target,after(),pool(id,slot),slot,amount,damage_.reach()};
     v.attackReady = ready;
-    strike(hit);
+    strike(hit,std::move(notice));
+    resolve();
+}
+
+void Combat::swing(Id id, std::vector<Id> const& targets, int slot, std::string const& kind) {
+    requireAlive(id);
+    encounters().requireParticipant(id);
+    auto& v = battle_.players.at(id);
+    check(v.attackReady <= after(), "Weapon on cooldown");
+    check(!targets.empty() && targets.size()<=8 &&
+          std::set<Id>(targets.begin(),targets.end()).size()==targets.size(), "Invalid swing");
+    // The application orders a swing at animation contact. Match the
+    // existing local_combat.SWUNG_TICKS guard once, not once per target.
+    auto ready = after(std::min(9,damage_.cooldown(weapon(id,slot))));
+    std::vector<std::pair<Impact,CombatNotice>> hits;
+    for (auto target : targets) {
+        auto enemy = battle_.enemies.find(target);
+        if (target<spawnBase || enemy==battle_.enemies.end() || !enemy->second.health ||
+            !reachable(id,target,damage_.reach())) continue;
+        CombatNotice notice;
+        auto amount = roll(id,enemy->second,slot,kind,{},notice.details);
+        hits.emplace_back(Impact{id,target,after(),pool(id,slot),slot,amount,damage_.reach()},std::move(notice));
+    }
+    if (hits.empty()) return;
+    v.attackReady = ready;
+    for (auto& [hit,notice] : hits) strike(hit,std::move(notice));
     resolve();
 }
 
@@ -147,14 +173,19 @@ void Combat::cast(Id id, Id target, int slot, int index) {
     check(v.mana >= plan.mana, "Insufficient mana");
     check(reachable(id,target,plan.reach), "Target out of reach or obstructed");
     auto range = distance(id,target);
-    std::vector<Impact> hits;
+    std::vector<std::pair<Impact,CombatNotice>> hits;
     for (auto const& hit : plan.hits) {
         if (range > hit.reach) continue;
         auto due = after(hit.delayTicks + hit.travelTicks(range));
-        auto amount = roll(id,battle_.enemies.at(target),slot,"ability",hit);
-        hits.push_back({id,target,due,key,slot,amount,hit.reach,hit.threshold,hit.bonus});
+        CombatNotice notice;
+        notice.ability = name;
+        auto amount = roll(id,battle_.enemies.at(target),slot,"ability",hit,notice.details);
+        hits.emplace_back(Impact{id,target,due,key,slot,amount,hit.reach,hit.threshold,hit.bonus},std::move(notice));
     }
-    battle_.pending.insert(battle_.pending.end(),hits.begin(),hits.end());
+    for (auto& entry : hits) {
+        battle_.pending.push_back(entry.first);
+        if (observer_) notices_.push_back(std::move(entry));
+    }
     v.cooldowns[name] = after(plan.cooldownTicks);
     if (plan.mana) {
         v.mana -= plan.mana;
@@ -170,13 +201,21 @@ void Combat::resolve() {
     for (auto const& hit : queued) {
         if (!battle_.players.at(hit.source).health || !battle_.enemies.at(hit.target).health) continue;
         if (hit.due > after()) battle_.pending.push_back(hit);
-        else if (reachable(hit.source,hit.target,hit.reach)) strike(hit);
+        else if (reachable(hit.source,hit.target,hit.reach)) {
+            auto notice = std::ranges::find_if(notices_,[&](auto const& entry){return entry.first==hit;});
+            if (notice==notices_.end()) strike(hit);
+            else {
+                auto report=std::move(notice->second);
+                notices_.erase(notice);
+                strike(hit,std::move(report));
+            }
+        }
         else emit_("combat.miss","target="+to_string(hit.target)+" reason=range-or-cover");
     }
     std::erase_if(battle_.pending,[&](auto const& p){ return !battle_.enemies.at(p.target).health; });
 }
 
-void Combat::strike(Impact const& hit) {
+void Combat::strike(Impact const& hit, CombatNotice notice) {
     auto& e = battle_.enemies.at(hit.target);
     auto& c = characters_.at(hit.source);
     auto& v = battle_.players.at(hit.source);
@@ -184,10 +223,18 @@ void Combat::strike(Impact const& hit) {
     AbilityHit scale;
     scale.threshold = hit.threshold;
     scale.bonus = hit.bonus;
-    auto amount = std::max(1,static_cast<int>(std::min(double(e.health),
-        std::round(hit.damage * scale.scale(e.health,stats.maxHealth)))));
+    auto full = std::max(1.,std::round(hit.damage * scale.scale(e.health,stats.maxHealth)));
+    auto amount = static_cast<int>(std::min(double(e.health),full));
     e.health -= amount;
     v.healAt = after(damage_.regenDelay());
+    if (observer_ && !notice.details.element.empty()) {
+        notice.player=hit.source;
+        notice.enemy=hit.target;
+        notice.dealt=amount;
+        notice.remaining=e.health;
+        notice.full=full;
+        observer_(notice);
+    }
     emit_("combat.hit","id="+to_string(hit.source)+" target="+to_string(hit.target)+
           " damage="+to_string(amount)+" remaining="+to_string(e.health));
     if (e.health) {
@@ -214,9 +261,15 @@ void Combat::retaliate(Id id, Enemy& e) {
     auto actor = e.target;
     bool managed = encounters_ && id >= spawnBase;
     if (!actor || (!managed && after() < e.attackReady) || !reachable(id,actor,damage_.enemyReach())) return;
+    if (defender_ && defender_(actor,id)) {
+        if (!managed) e.attackReady=after(damage_.enemyCooldown());
+        return;
+    }
     auto& v = battle_.players.at(actor);
     auto stats = damage_.enemy(e.base,e.level,characters_.at(actor),levels_,e.slot);
+    auto taken = std::min(v.health,double(stats.damage));
     v.health = std::max(0.,v.health-stats.damage);
+    if (observer_) observer_({actor,id,taken,v.health,double(stats.damage),{}, {},true});
     v.healAt = after(damage_.regenDelay());
     if (!managed) e.attackReady = after(damage_.enemyCooldown());
     emit_("combat.incoming","id="+to_string(actor)+" source="+to_string(id)+" damage="+to_string(stats.damage));
@@ -233,9 +286,13 @@ void Combat::retaliate(Id id, Enemy& e) {
 }
 
 void Combat::respawn(Id id) {
+    respawn(id,battle_.players.at(id).home);
+}
+
+void Combat::respawn(Id id, Vec3 destination) {
     auto& v = battle_.players.at(id);
     check(v.respawn != 0, "Character is alive");
-    world_.move(id,v.home.x,v.home.y,v.home.z);
+    world_.move(id,destination.x,destination.y,destination.z);
     v.health = maximum(id);
     v.mana = 100;
     v.attackReady = v.respawn = v.healAt = v.manaAt = 0;
@@ -245,6 +302,8 @@ void Combat::respawn(Id id) {
 
 void Combat::tick() {
     resolve();
+    // Discard metadata for misses, cancelled casts and despawned targets.
+    std::erase_if(notices_,[&](auto const& entry){ return entry.first.due<=after(); });
     if (encounters_) encounters_->tick();
     auto now = after();
     for (auto& [id,e] : battle_.enemies) {

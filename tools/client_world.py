@@ -56,17 +56,20 @@ def mysql_environment(directory):
             or values["host"] != "127.0.0.1" or type(values["port"]) is not int or not 0 < values["port"] <= 65535
             or not all(isinstance(values[k],str) and values[k] for k in ("user","password","database"))):
         raise ValueError("Invalid local MySQL configuration")
-    return {"EVERWARD_MYSQL_"+key.upper():str(value) for key,value in values.items()}
+    env = {"EVERWARD_MYSQL_"+key.upper():str(value) for key,value in values.items()}
+    if (directory/"domains.enabled").is_file():
+        env["EVERWARD_MYSQL_SPLIT"] = "1"
+    return env
 
 
 def publish_profile(source, queue, cid, destination):
-    # Keep the import as the display source. Carry forward only the two
+    # Keep the import as the display source. Carry forward only the selected
     # native profile documents. Never copy the live request/lease tables.
     copy_database(source, destination)
     with closing(sqlite3.connect(queue.as_uri()+"?mode=ro", uri=True)) as current:
         documents = current.execute(
             "SELECT system,data,updated_at FROM character_state WHERE character_id=? "
-            "AND system IN ('preferences','territories')", (cid,)).fetchall()
+            "AND system IN ('preferences','territories','home','lore')", (cid,)).fetchall()
     with closing(sqlite3.connect(destination)) as out, out:
         out.execute("PRAGMA foreign_keys=ON")
         out.executemany("INSERT INTO character_state(character_id,system,data,updated_at) VALUES(?,?,?,?) "
@@ -252,6 +255,11 @@ def main():
         raise ValueError("This entry point requires the local launcher checkout")
     if args.launcher and (args.legacy_bridge or args.preview):
         parser.error("Desktop launch requires the native saved world")
+    auth_dir = profile.parent / "mysql"
+    if settings["backend"] == "mysql" and (auth_dir/"domains.enabled").is_file():
+        os.environ["EVERWARD_AUTH_DIRECTORY"] = str(auth_dir)
+    else:
+        os.environ.pop("EVERWARD_AUTH_DIRECTORY", None)
     accounts = Accounts(settings["accounts"])
     print("EverwardCore | " + ("Temporary session" if temporary else "Local C++ world via "+settings["backend"]))
     if args.launcher:

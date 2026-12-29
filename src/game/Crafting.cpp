@@ -288,9 +288,11 @@ struct Crafting::Book {
                 f.reward = evt[1].n(0,1000000);
             }
             f.first = !row["first"].missing();
+            if (f.first) r.achievement = row["first"].n();
             if (row.fields.contains("camp_unlock")) {
                 check(format == 2 && !f.first && !f.event && !r.gear && r.quantity == 1 && out.name == r.name);
                 f.unlock = row["camp_unlock"].n(1);
+                r.achievement = f.unlock;
             }
             if (!row["cooldown"].missing()) {
                 auto& times = row["cooldown"].list();
@@ -414,6 +416,10 @@ std::vector<Key> Crafting::recipes(std::string const& station) const {
 }
 
 Recipe const& Crafting::recipe(Key id) const { return get(book_->formulas,id).info; }
+
+bool Crafting::inReach(Vec3 origin, std::string const& station) const {
+    return distance(origin,get(book_->stations,station).position) <= 10;
+}
 std::string const& Crafting::itemName(int definition) const { return get(book_->items,definition).name; }
 
 void Crafting::read(Character& c, std::string const& json) const {
@@ -439,14 +445,14 @@ void Crafting::read(Character& c, std::string const& json) const {
     c.craftCooldowns = std::move(cooldowns);
 }
 
-CraftResult Crafting::craft(Character& c, Vec3 origin, std::string const& station,
+CraftResult Crafting::plan(Character& c, Vec3 origin, std::string const& station,
                             Key id, int quantity, std::vector<int> const& choices,
-                            Size epochSeconds, std::mt19937& rng) const {
+                            Size epochSeconds, std::mt19937* rng) const {
     auto& f = get(book_->formulas,id);
     auto& r = f.info;
     auto& place = get(book_->stations,station);
     check(f.accepts(place),"Incorrect station type or tier");
-    check(distance(origin,place.position) <= 10,"Station out of reach");
+    check(inReach(origin,station),"Station out of reach");
     check(quantity >= 1 && quantity <= 10000 && epochSeconds >= 0,"Invalid quantity or clock");
     check(choices.empty() || choices.size() == r.ingredients.size(),"Choose one item per ingredient");
     int level = c.trades.contains(r.skill) ? c.trades.at(r.skill).rank : 0;
@@ -500,12 +506,13 @@ CraftResult Crafting::craft(Character& c, Vec3 origin, std::string const& statio
             for (auto& [slot,stack] : bag) if (stackable(stack)) room += item.stack - stack.count;
         made = quantity * r.quantity;
         check(made <= room,"Inventory full");
+        if (!rng) return {};
         if (!r.gear && made < room) {
             auto chance = std::min(book_->bonus(f,picked,rank),double(room));
             auto whole = static_cast<int>(chance);
             Size bonus = Size{whole}*quantity;
             std::bernoulli_distribution roll(chance-whole);
-            if (chance > whole) for (int i = 0; i < quantity; ++i) bonus += roll(rng);
+            if (chance > whole) for (int i = 0; i < quantity; ++i) bonus += roll(*rng);
             made = static_cast<int>(std::min<Size>(room,made+bonus*r.quantity));
         }
         int remaining = made;
@@ -525,13 +532,14 @@ CraftResult Crafting::craft(Character& c, Vec3 origin, std::string const& statio
             if (r.gear) {
                 output.durability = item.durability;
                 output.score = score;
-                output.perks = book_->perks(item,rng);
+                output.perks = book_->perks(item,*rng);
             }
             remaining -= output.count;
             bag.emplace(i,std::move(output));
         }
         check(!remaining,"Inventory full");
     }
+    if (!rng) return {}; // camp unlocks produce no item
     if (first) next.firstCrafts.insert(id);
     next.currency -= fee;
     validateInventory(next.inventory);

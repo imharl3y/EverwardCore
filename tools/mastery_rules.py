@@ -62,11 +62,13 @@ def main():
         with closing(sqlite3.connect(dest)) as db, db:
             db.execute("CREATE TABLE pools(id INTEGER PRIMARY KEY, cap INTEGER NOT NULL)")
             db.execute("CREATE TABLE costs(rank INTEGER PRIMARY KEY, xp INTEGER NOT NULL)")
+            db.execute("CREATE TABLE refunds(rank INTEGER PRIMARY KEY, azoth INTEGER NOT NULL)")
             db.execute("CREATE TABLE weapons(definition INTEGER PRIMARY KEY, pool INTEGER NOT NULL)")
             db.execute("""CREATE TABLE nodes(id INTEGER PRIMARY KEY, pool INTEGER, name TEXT, side INTEGER,
                           row_index INTEGER, prerequisite INTEGER, active INTEGER, enabled INTEGER)""")
             db.executemany("INSERT INTO pools VALUES (?,?)", caps.items())
             db.executemany("INSERT INTO costs VALUES (?,?)", costs.items())
+            db.executemany("INSERT INTO refunds VALUES (?,?)", rules.respec.items())
             db.executemany("INSERT INTO weapons VALUES (?,?)", weapons)
             db.executemany("INSERT INTO nodes VALUES (?,?,?,?,?,?,?,?)", nodes)
     except BaseException:

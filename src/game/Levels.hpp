@@ -18,6 +18,7 @@ public:
 
     void validate(Character const&) const;
     [[nodiscard]] int level(Character const&) const; // one-based
+    void setLevel(Character&, int displayed) const;
     [[nodiscard]] int unspent(Character const&) const;
     [[nodiscard]] std::optional<std::int64_t> nextExperience(Character const& c) const {
         auto next = static_cast<std::size_t>(level(c));

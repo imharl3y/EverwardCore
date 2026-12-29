@@ -80,6 +80,7 @@ struct Preview {
     Clock::time_point last{};
     std::optional<Vec3> goal{};
     Vec3 velocity{};
+    double riding{}, pace{speedLimit};
     bool edgeHeld{}, leftAtEdge{};
     std::uint64_t edgeSince{}, lastTrack{};
 
@@ -125,7 +126,7 @@ struct Preview {
             if (distance < 1e-6 || state.battle.players.at(id).health<=0) goal.reset();
             else {
                 // Do not overshoot the target on the final partial stride.
-                double scale = std::min<double>(World::ticksPerSecond,speedLimit/distance);
+                double scale = std::min<double>(World::ticksPerSecond,pace/distance);
                 velocity = {dx*scale,dy*scale,0};
             }
         }
@@ -147,7 +148,7 @@ struct Preview {
         if (!edgeHeld || !goal || tick-edgeSince < World::ticksPerSecond/2) return;
         auto start = world.body(id).feet;
         double gap = std::hypot(goal->x-start.x,goal->y-start.y);
-        if (gap<=1.5 || gap>16 || gap*World::ticksPerSecond > speedLimit*static_cast<double>(tick-edgeSince)) return;
+        if (gap<=1.5 || gap>16 || gap*World::ticksPerSecond > pace*static_cast<double>(tick-edgeSince)) return;
         auto map = world.map();
         auto landing = Navigation(map).stand({goal->x,goal->y,start.z});
         if (!landing || std::abs(landing->z-start.z)>.5 || std::abs(goal->z-landing->z)>.75) return;
@@ -187,6 +188,7 @@ struct Preview {
         }
         if (line=="quit" || line=="leave") {
             if (!entered()) return line=="quit";
+            riding=0;
             leftAtEdge = edgeHeld;
             goal.reset();
             steer();
@@ -208,6 +210,9 @@ struct Preview {
             auto point = destination(line.substr(5),world.entity(id),world.map());
             if (!point) return false;
             trades.cancel(id);
+            auto const& player=world.entity(id);
+            double gap=std::hypot(point->x-player.x,point->y-player.y);
+            pace=riding>0 ? std::min(std::max(8.5,riding*8.5/6.6),std::max(3.,gap/.25)) : speedLimit;
             goal = point;
             steer();
             reconcile();
@@ -230,19 +235,20 @@ struct Preview {
         out << R"(,"motion":{"water":"dry","velocity":)";
         vector(out,body.velocity);
         out << R"(,"grounded":)" << body.grounded << R"(,"edgeHeld":)" << edgeHeld
-            << R"(},"route":[],"players":[],"gathering":null,"drops":[],"resources":[])"
-            << R"(,"combat":{"health":)" << vitals.health << R"(,"max_health":)" << combat.maximum(id)
+            << R"(},"route":[],"players":[])";
+        display.clientWorld.append(out,world,combat,trades,state,id);
+        display.journal.append(out);
+        display.craft.append(out,state.profiles.at(id),trades.crafting());
+        out << R"(,"combat":{"health":)" << vitals.health << R"(,"max_health":)" << combat.maximum(id)
             << R"(,"alive":)" << (vitals.health>0) << R"(,"level":)" << combat.level(id)
             << R"(,"mana":{"cur":)" << vitals.mana << R"(,"max":100,"wait":0,"rate":)" << 2.0/World::ticksPerSecond
             << R"(},"respawn_tick":)" << vitals.respawn << R"(,"heal_tick":)" << vitals.healAt
             << R"(,"cooldown":)" << vitals.attackReady << R"(,"kills":)" << vitals.kills
             << R"(,"deaths":)" << vitals.deaths << R"(,"tick":)" << world.tick()
             << R"(,"weapon_slot":)" << display.hand << R"(,"reach":)" << display.reach
-            << R"(,"target":null,"last_hit":null,"last_strike":null,"orders":[],"position":)";
+            << display.live.fields(state.battle,id,world.tick()) << R"(,"position":)";
         vector(out,body.feet);
-        out << R"(},"mobs":[)";
-        population(out,true);
-        out << "]}";
+        out << "}}";
         return out.str();
     }
 
@@ -267,12 +273,12 @@ struct Preview {
         vector(out,body.velocity);
         out << R"(,"grounded":)" << body.grounded << R"(,"blocked":)" << (body.blocked || edgeHeld)
             << R"(,"edgeHeld":)" << edgeHeld << R"(,"mobs":[)";
-        population(out,false);
+        population(out);
         out << "]}";
         return out.str();
     }
 
-    void population(std::ostream& out, bool client) const {
+    void population(std::ostream& out) const {
         bool first = true;
         if (entered()) for (auto& [actor,brain] : state.battle.population.active) {
             auto& entity = world.entity(actor);
@@ -290,18 +296,8 @@ struct Preview {
                 cooldown = enemy.attackReady;
             }
             out << R"({"id":)" << actor-spawnBase;
-            if (client) {
-                bool civilian = brain.mode==Intent::civilian;
-                out << R"(,"archetype":)" << std::quoted(entity.name) << R"(,"name":)" << std::quoted(entity.name)
-                    << (civilian ? R"(,"kind":"npc","behavior":"stand","level":null,"damage":null,"health":null,"max_health":null)"
-                                 : R"(,"kind":"creature","behavior":"","damage":0)")
-                    << R"(,"hostile":false,"type":"","attacks":0,"index":)" << brain.waypoint
-                    << R"(,"blocked":0,"route":[],"velocity":[0,0,0])";
-                if (!civilian) out << R"(,"level":)" << level << R"(,"health":)" << health << R"(,"max_health":)" << maximum;
-            } else {
-                out << R"(,"base":)" << std::quoted(entity.name) << R"(,"level":)" << level
-                    << R"(,"health":)" << health << R"(,"maximum":)" << maximum;
-            }
+            out << R"(,"base":)" << std::quoted(entity.name) << R"(,"level":)" << level
+                << R"(,"health":)" << health << R"(,"maximum":)" << maximum;
             out << R"(,"position":)";
             vector(out,{entity.x,entity.y,entity.z});
             out << R"(,"home":)";
@@ -320,7 +316,7 @@ constexpr auto rejected = R"({"event":"rejected"})";
 } // namespace
 
 int session(World& world, Combat& combat, Trades& trades, Checkpoint& state, Characters& auth, CombatId id,
-            std::filesystem::path const& queue, Database* working) {
+            std::filesystem::path const& queue, Database* working, QuestCommands* quests) {
     try {
         auth.requirePlayer(id);
         if (!state.battle.population.participants.empty()) {
@@ -347,6 +343,8 @@ int session(World& world, Combat& combat, Trades& trades, Checkpoint& state, Cha
                     working->save({world.tick(),world.snapshot(),state.profiles,state.battle});
                     return true;
                 }};
+            gateway.quests=quests;
+            gateway.riding=&preview.riding;
             return gateway.run(queue,preview.snapshot("ready"));
         }
         std::cout << preview.snapshot("ready") << std::endl;
