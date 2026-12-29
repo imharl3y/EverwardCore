@@ -1,0 +1,159 @@
+#include "database/Database.hpp"
+#if defined(EVERWARD_WINSQLITE)
+#include <winsqlite/winsqlite3.h>
+#else
+#include <sqlite3.h>
+#endif
+
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+
+namespace fs = std::filesystem;
+using namespace everward;
+
+namespace {
+void require(bool condition, char const* error) {
+    if (!condition) throw std::runtime_error(error);
+}
+
+template <class Function>
+void reject(Function action, char const* message) {
+    try { action(); }
+    catch (std::exception const&) { return; }
+    throw std::runtime_error(message);
+}
+
+struct Sandbox {
+    fs::path path = fs::temp_directory_path() /
+        ("everward-db-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    Sandbox() {
+        require(fs::create_directory(path), "Cannot create disposable DB directory");
+    }
+    ~Sandbox() {
+        std::error_code error;
+        fs::remove_all(path, error);
+    }
+};
+
+std::string bytes(fs::path const& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("Cannot read fixture");
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+template <class Connection>
+void roundTrip(Connection const& where, fs::path const& sqlRoot) {
+    Entity a{1, "O'Brien \xc3\xa9", -0.1, 42.12345678901234, 0.0};
+    Entity b{5'000'000'000LL, "Orange", 256, 0, -8.25};
+    {
+        Database db(where, sqlRoot);
+        reject([&] { db.save({}); }, "Unmigrated writer succeeded");
+        require(db.migrate() >= 3, "Expected a fresh database");
+        require(db.migrate() == 0, "Migrations repeated");
+        require(db.load() == Checkpoint{}, "Incorrect initial state");
+        db.save({3, {b, a}});
+    }
+    Database db(where, sqlRoot);
+    require(db.migrate() == 0, "Reopen migrated twice");
+    Checkpoint expected{3, {a, b}};
+    require(db.load() == expected, "Incorrect reloaded data or sort order");
+    reject([&] { db.save({5, {a, a}}); }, "Duplicate key accepted");
+    require(db.load() == expected, "Partial save committed");
+    reject([&] { db.save({2, {}}); }, "Tick regression accepted");
+    reject([&] { db.save({World::maxTick + 1, {}}); }, "Tick overflow accepted");
+    auto bad = a;
+    bad.x = std::numeric_limits<double>::infinity();
+    reject([&] { db.save({4, {bad}}); }, "Invalid coordinates accepted");
+    bad = a;
+    bad.id = 0;
+    reject([&] { db.save({4, {bad}}); }, "Invalid entity ID accepted");
+    bad = a;
+    bad.name = std::string(256, 'X');
+    reject([&] { db.save({4, {bad}}); }, "Oversized name accepted");
+    require(db.load() == expected, "Rejected data changed snapshot");
+    Database stale(where, sqlRoot);
+    stale.migrate();
+    require(stale.load() == expected, "Bad secondary reader");
+    db.save({4, {b}});
+    reject([&] { stale.save({5, {a}}); }, "Stale writer succeeded");
+    require(stale.load() == Checkpoint{4, {b}}, "Deleted entity reappeared");
+    stale.save({World::maxTick, {}});
+    require(db.load() == Checkpoint{World::maxTick, {}}, "Failed to clear world");
+}
+
+void sqliteChecks(fs::path const& root) {
+    Sandbox tmp;
+    auto file = tmp.path / "world.sqlite";
+    roundTrip(file, root);
+
+    fs::copy(root / "sqlite", tmp.path / "sqlite", fs::copy_options::recursive);
+    auto entities = tmp.path / "sqlite/002_entities.sql";
+    auto original = bytes(entities);
+    {
+        std::ofstream windows(entities, std::ios::binary);
+        for (char c : original) {
+            if (c == '\r') continue;
+            if (c == '\n') windows.put('\r');
+            windows.put(c);
+        }
+    }
+    Database db(file, tmp.path);
+    require(db.migrate() == 0, "Line-ending conversion reported drift");
+    std::ofstream(entities, std::ios::app) << "\n-- drift\n";
+    reject([&] { db.migrate(); }, "Migration checksum drift accepted");
+    reject([&] { (void)db.load(); }, "Read after failed migration");
+
+    // A failed SQLite upgrade rolls back the ledger, tables and seed.
+    auto fresh = tmp.path / "fail.sqlite";
+    Database retry(fresh, tmp.path);
+    std::ofstream(entities) << "INVALID SQL;";
+    reject([&] { retry.migrate(); }, "Failed migration silently accepted");
+    std::ofstream(entities, std::ios::binary) << original;
+    require(retry.migrate() >= 3 && retry.load() == Checkpoint{}, "Incomplete migration rollback");
+    fs::remove(entities);
+    reject([&] { retry.migrate(); }, "Missing migration accepted");
+
+    auto foreign = tmp.path / "foreign.sqlite";
+    sqlite3* raw = nullptr;
+    auto name = foreign.u8string();
+    require(sqlite3_open(reinterpret_cast<char const*>(name.c_str()), &raw) == SQLITE_OK, "Cannot open fixture");
+    auto result = sqlite3_exec(raw, "CREATE TABLE unrelated(id INTEGER PRIMARY KEY);"
+                                   "INSERT INTO unrelated VALUES (1)", nullptr, nullptr, nullptr);
+    sqlite3_close(raw);
+    require(result == SQLITE_OK, "Cannot insert fixture");
+    auto before = bytes(foreign);
+    reject([&] { Database(foreign, root).migrate(); }, "Foreign database accepted");
+    require(before == bytes(foreign), "Foreign database changed");
+}
+
+std::string env(char const* name) {
+    auto* value = std::getenv(name);
+    if (!value) throw std::runtime_error(std::string("Missing ") + name);
+    return value;
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        if (argc == 3 && std::string(argv[2]) == "--mysql") {
+            MySqlOptions options{env("EVERWARD_MYSQL_HOST"), env("EVERWARD_MYSQL_USER"),
+                                 env("EVERWARD_MYSQL_PASSWORD"), env("EVERWARD_MYSQL_DATABASE")};
+            if (std::getenv("EVERWARD_MYSQL_PORT"))
+                options.port = static_cast<unsigned>(std::stoul(env("EVERWARD_MYSQL_PORT")));
+            roundTrip(options, argv[1]);
+            std::cout << "MySQL snapshot and migration tests passed\n";
+        } else if (argc == 2) {
+            sqliteChecks(argv[1]);
+            std::cout << "SQLite snapshot and migration tests passed\n";
+        } else {
+            throw std::invalid_argument("Expected SQL root and optional --mysql");
+        }
+    } catch (std::exception const& ex) {
+        std::cerr << ex.what() << '\n';
+        return 1;
+    }
+}

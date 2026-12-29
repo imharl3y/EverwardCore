@@ -1,0 +1,39 @@
+#pragma once
+
+#include "game/World.hpp"
+#include <filesystem>
+#include <memory>
+
+namespace everward {
+
+struct Checkpoint {
+    std::uint64_t tick{};
+    std::vector<Entity> entities;
+    bool operator==(Checkpoint const&) const = default;
+};
+
+struct MySqlOptions {
+    std::string host, user, password, database;
+    unsigned int port = 3306;
+};
+
+// Single-owner connection. The revision read with a snapshot is checked on
+// save, so a stale simulation cannot overwrite a later commit.
+class Database {
+public:
+    Database(std::filesystem::path sqliteFile, std::filesystem::path sqlRoot);
+    Database(MySqlOptions options, std::filesystem::path sqlRoot);
+    ~Database();
+    Database(Database const&) = delete;
+    Database& operator=(Database const&) = delete;
+
+    std::size_t migrate();
+    [[nodiscard]] Checkpoint load();
+    void save(Checkpoint const& snapshot);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace everward

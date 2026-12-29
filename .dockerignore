@@ -1,0 +1,13 @@
+*
+!CMakeLists.txt
+!src/
+!src/**
+!tests/
+!tests/**
+!sql/
+!sql/**
+!configs/
+!configs/worldserver.conf
+**/*.local.conf
+**/*.sqlite*
+**/__pycache__

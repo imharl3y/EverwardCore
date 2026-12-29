@@ -1,0 +1,7 @@
+CREATE TABLE IF NOT EXISTS everward_entities (
+    id INTEGER PRIMARY KEY CHECK (id > 0),
+    name TEXT NOT NULL CHECK (length(CAST(name AS BLOB)) BETWEEN 1 AND 255),
+    x REAL NOT NULL,
+    y REAL NOT NULL,
+    z REAL NOT NULL
+) STRICT;
