@@ -76,6 +76,7 @@ struct Row {
     void timestamp(int i) { check(sqlite3_bind_double(stmt.get(),i,now())==SQLITE_OK); }
     bool next() {
         int rc = sqlite3_step(stmt.get());
+        if (rc==SQLITE_CONSTRAINT) throw PreviewConstraint{};
         check(rc==SQLITE_ROW || rc==SQLITE_DONE);
         return rc==SQLITE_ROW;
     }
@@ -240,8 +241,8 @@ std::string preference(sqlite3* db, Id id, Fields const& fields) {
         accept(value.type=="true" || value.type=="false");
     }
     Row update(db,R"sql(
-        UPDATE character_state SET data=json_set(data,?1,json(?2),'$.updated_at',datetime('now','localtime')),
-          updated_at=datetime('now') WHERE system='preferences' AND character_id=?3 AND
+        UPDATE character_state SET data=json_set(data,?1,json(?2),'$.updated_at',CURRENT_TIMESTAMP),
+          updated_at=CURRENT_TIMESTAMP WHERE system='preferences' AND character_id=?3 AND
           (json_type(data,?1) IS NOT json_type(?2) OR json_extract(data,?1) IS NOT json_extract(?2,'$'))
     )sql");
     update.bind(1,"$."+name);
@@ -249,7 +250,7 @@ std::string preference(sqlite3* db, Id id, Fields const& fields) {
     update.integer(3,id);
     check(!update.next());
     if (!sqlite3_changes(db)) return R"({"changed":false})";
-    Row touch(db,"UPDATE characters SET updated_at=datetime('now') WHERE id=?1");
+    Row touch(db,"UPDATE characters SET updated_at=CURRENT_TIMESTAMP WHERE id=?1");
     touch.integer(1,id);
     check(!touch.next() && sqlite3_changes(db)==1);
     return R"({"changed":true})";
@@ -262,6 +263,21 @@ std::string normalized(std::string name) {
     if (name.ends_with(suffix)) name.resize(name.size()-suffix.size());
     std::erase_if(name,[](char c){return c==' ' || c=='_' || c=='-' || c=='\'';});
     return name;
+}
+
+// Optional profile changes never mutate the in-memory simulation. Roll back
+// both writes on a constraint violation. Lease and I/O failures remain fatal.
+auto profileChange(sqlite3* db, auto write) {
+    execute(db,"SAVEPOINT profile_change");
+    try {
+        auto reply=write();
+        execute(db,"RELEASE profile_change");
+        return reply;
+    } catch (PreviewConstraint const&) {
+        execute(db,"ROLLBACK TO profile_change; RELEASE profile_change");
+        std::cerr << "Profile update refused by database constraint\n";
+        throw Denied{};
+    }
 }
 
 struct Link {
@@ -363,7 +379,7 @@ struct Link {
         accept(key.type=="text" && (lease.empty() || lease==key.text) && engine.auth.leased(key.text));
         if (profile) {
             accept(kind=="preference");
-            std::string reply = preference(db,id,data);
+            std::string reply = profileChange(db,[&]{ return preference(db,id,data); });
             validateLease(key.text);
             return reply;
         }
@@ -415,7 +431,8 @@ struct Link {
             if (action=="gm") {
                 result << gm(value);
             } else if (action=="home" || action=="discover") {
-                auto reply=previewTravel(db,id,engine.world.tick(),action,value.type,value.text);
+                auto readOrWrite = [&]{ return previewTravel(db,id,engine.world.tick(),action,value.type,value.text); };
+                auto reply = action=="home" ? readOrWrite() : profileChange(db,readOrWrite);
                 accept(reply.has_value());
                 result << *reply;
             } else if (action=="track" || action=="walk") {

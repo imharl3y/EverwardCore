@@ -34,6 +34,7 @@ struct Statement {
     }
     bool row() {
         auto rc = sqlite3_step(stmt.get());
+        if (rc==SQLITE_CONSTRAINT) throw PreviewConstraint{};
         check(rc==SQLITE_ROW || rc==SQLITE_DONE);
         return rc==SQLITE_ROW;
     }
@@ -116,16 +117,18 @@ Reply discover(sqlite3* db, Id cid, Id tick, std::string const& doc, std::string
     auto count = current.number(0);
     if (current.number(1)) return R"({"new":false,"discovered":)" + std::to_string(count) + "}";
     if (count>=limit) return {};
+    // Some Windows SQLite builds return NULL for the localtime modifier.
+    // Keep both non-null timestamps in UTC, as for preference writes.
     Statement insert(db,R"sql(
         INSERT INTO character_state(character_id,system,data,updated_at)
-        VALUES(?1,'territories',json_insert(?2,'$.discovered[#]',json(?3)),datetime('now','localtime'))
+        VALUES(?1,'territories',json_insert(?2,'$.discovered[#]',json(?3)),CURRENT_TIMESTAMP)
         ON CONFLICT(character_id,system) DO UPDATE SET data=excluded.data,updated_at=excluded.updated_at
     )sql");
     insert.bind(1,cid);
     insert.bind(2,doc);
     insert.bind(3,entry.text(1));
     check(!insert.row() && sqlite3_changes(db)==1);
-    Statement touch(db,"UPDATE characters SET updated_at=datetime('now','localtime') WHERE id=?1");
+    Statement touch(db,"UPDATE characters SET updated_at=CURRENT_TIMESTAMP WHERE id=?1");
     touch.bind(1,cid);
     check(!touch.row() && sqlite3_changes(db)==1);
     return R"({"new":true,"discovered":)" + std::to_string(count+1) + "}";

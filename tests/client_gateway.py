@@ -74,6 +74,11 @@ def test(exe, root, legacy):
             assert bridge.view["character"] == char.name
             assert bridge.view["combat"]["health"] > 0
             assert bridge.view["progress"]["level"] == 0 and bridge.view["combat"]["level"] == 1
+            if not legacy:
+                for fresh in (True, False):
+                    reply = bridge.order("discover", dict(ref="a"*32, other="b"*32, territory=44, value=0))
+                    until(lambda: bool(reply))
+                    assert reply[0]["new"] is fresh
             initial = bridge.view["tick"]
             bridge.report((255, 2, 2))
             until(lambda: bridge.position[0] > 254.5)

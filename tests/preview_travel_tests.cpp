@@ -18,11 +18,11 @@ int main() {
     std::unique_ptr<sqlite3,decltype(&sqlite3_close)> connection(db,sqlite3_close);
     auto run = [&](char const* sql) { check(sqlite3_exec(db,sql,nullptr,nullptr,nullptr)==SQLITE_OK); };
     run(R"sql(
-        CREATE TABLE characters(id,updated_at);
-        INSERT INTO characters VALUES(7,NULL);
+        CREATE TABLE characters(id,updated_at TEXT NOT NULL);
+        INSERT INTO characters VALUES(7,CURRENT_TIMESTAMP);
         CREATE TABLE everward_preview(cid,version);
         INSERT INTO everward_preview VALUES(7,6);
-        CREATE TABLE character_state(character_id,system,data,updated_at,PRIMARY KEY(character_id,system));
+        CREATE TABLE character_state(character_id,system,data,updated_at TEXT NOT NULL,PRIMARY KEY(character_id,system));
         BEGIN IMMEDIATE;
     )sql");
     using everward::previewTravel;
@@ -35,7 +35,7 @@ int main() {
         INSERT INTO character_state VALUES(7,'home','{"version":1,
         "inn":{"name":"Inn","position":[3,4,5],"ref":"a123456789abcdef0123456789abcdef","tick":1},
         "camp":{"at":[3,4,6],"position":[3,4,5],"ref":"b123456789abcdef0123456789abcdef","tick":3},
-        "recalled":7}',NULL);
+        "recalled":7}',CURRENT_TIMESTAMP);
     )sql");
     auto saved=read();
     check(saved && saved->contains(R"("name":"Inn")") && saved->contains(R"("at":[3,4,6])"));

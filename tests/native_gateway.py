@@ -61,19 +61,19 @@ def test(exe, sql, root):
     with closing(sqlite3.connect(queue)) as db, db:
         db.executescript("""
             CREATE TABLE local_world(format,id);
-            CREATE TABLE characters(id,name,uuid,owner,source,deleted_at,updated_at);
-            CREATE TABLE character_state(character_id,system,data,updated_at,PRIMARY KEY(character_id,system));
-            INSERT INTO character_state VALUES(1,'preferences','{}',NULL);
+            CREATE TABLE characters(id,name,uuid,owner,source,deleted_at,updated_at TEXT NOT NULL);
+            CREATE TABLE character_state(character_id,system,data,updated_at TEXT NOT NULL,PRIMARY KEY(character_id,system));
+            INSERT INTO character_state VALUES(1,'preferences','{}',CURRENT_TIMESTAMP);
             CREATE TABLE everward_preview(version,world_id,cid,company);
-            INSERT INTO character_state VALUES(1,'inventory','{"currency":0,"bag":[],"owned":{}}',NULL);
-            INSERT INTO character_state VALUES(1,'loadouts','{"loadouts":{}}',NULL);
-            INSERT INTO character_state VALUES(1,'tradeskill','{"progress":{}}',NULL);
+            INSERT INTO character_state VALUES(1,'inventory','{"currency":0,"bag":[],"owned":{}}',CURRENT_TIMESTAMP);
+            INSERT INTO character_state VALUES(1,'loadouts','{"loadouts":{}}',CURRENT_TIMESTAMP);
+            INSERT INTO character_state VALUES(1,'tradeskill','{"progress":{}}',CURRENT_TIMESTAMP);
             CREATE TABLE local_collision_requests(id PRIMARY KEY,action,instance,ticks,expires,result);
             CREATE TABLE local_actor_requests(id PRIMARY KEY,payload);
             CREATE TABLE local_profile_requests(id PRIMARY KEY,action,owner,payload,expires,result);
         """)
         db.execute("INSERT INTO local_world VALUES(1,?)", (world,))
-        db.execute("INSERT INTO characters VALUES(1,'Traveler',?,'owner',NULL,NULL,NULL)", (uid,))
+        db.execute("INSERT INTO characters VALUES(1,'Traveler',?,'owner',NULL,NULL,CURRENT_TIMESTAMP)", (uid,))
         db.execute("INSERT INTO everward_preview VALUES(6,?,1,'null')", (world,))
 
     @contextmanager
@@ -144,6 +144,15 @@ def test(exe, sql, root):
         home = ask("exchange",dict(active,action="home",value=None))["result"]
         assert home["inn"] is None and home["camp"] is None and home["recall_every"]==27000
         discover = dict(ref="a"*32,other="b"*32,territory=44,value=0)
+        # Force the second write to fail. The first must be rolled back and
+        # the same activation must still be able to make the discovery.
+        with closing(sqlite3.connect(queue)) as db, db:
+            db.execute("""CREATE TRIGGER fail_touch BEFORE UPDATE ON characters
+                          BEGIN SELECT RAISE(ABORT,'test constraint'); END""")
+        assert "error" in ask("exchange",dict(active,action="discover",value=discover))
+        with closing(sqlite3.connect(queue)) as db, db:
+            assert not db.execute("SELECT 1 FROM character_state WHERE system='territories'").fetchone()
+            db.execute("DROP TRIGGER fail_touch")
         for fresh in (True,False):
             answer = ask("exchange",dict(active,action="discover",value=discover))
             assert answer["result"]=={"new":fresh,"discovered":1}
@@ -181,6 +190,9 @@ def test(exe, sql, root):
         pref = dict(character=1,lease=lease,name="autoTraversal",value=True)
         assert ask("preference",pref)=={"changed":True}
         assert ask("preference",pref)=={"changed":False}
+        with closing(sqlite3.connect(queue)) as db:
+            item, = db.execute("SELECT data FROM character_state WHERE system='preferences'").fetchone()
+            assert json.loads(item)["updated_at"]
         assert "error" in ask("preference",dict(pref,character=2))
         assert "error" in ask("preference",dict(pref,name="chatLanguage",value=23))
         assert ask("link-leave",active)["result"]["state"]=="left"
