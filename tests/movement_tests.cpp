@@ -46,6 +46,9 @@ void movement(fs::path const& path) {
         {{253, 1, 0}, {254, 4, 7}}, {{251, 6, 4}, {253, 7, 5}}, {{251, 10, 2}, {254, 13, 3}}
     });
     World world(map);
+    check(!map->clear({251,2,2},{256,2,2}), "Combat ray crossed a wall");
+    check(map->clear({251,5,2},{256,5,2}), "Open combat ray rejected");
+    check(!map->clear({257,5,2},{263,5,2}), "Combat ray crossed a hill");
     world.spawn({1, "Scout", 251, 2, -10});
     check(world.body(1).grounded && world.entity(1).z == 2, "Placement below terrain");
     reject([&] { world.move(1, 253, 2, 2); });

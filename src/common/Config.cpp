@@ -44,7 +44,8 @@ Config Config::load(fs::path const& file) {
 
     std::string backend, database, log, terrain, scene;
     bool terrainSeen = false, sceneSeen = false;
-    std::string accounts, levels, equipment;
+    std::string accounts, levels, equipment, combat;
+    bool combatSeen = false;
     bool accountsSeen = false, levelsSeen = false, equipmentSeen = false;
     bool backendSeen = false, databaseSeen = false, logSeen = false;
     std::size_t number = 0;
@@ -85,6 +86,8 @@ Config Config::load(fs::path const& file) {
             assign(levelsSeen, levels);
         else if (key == "equipment")
             assign(equipmentSeen, equipment);
+        else if (key == "combat")
+            assign(combatSeen, combat);
         else
             invalid(number, "Unknown configuration setting");
     }
@@ -112,7 +115,7 @@ Config Config::load(fs::path const& file) {
         throw std::runtime_error("Character mode requires accounts, levels and equipment");
     Config result{resolve(location, database, false), resolve(location, log, true), backend, asset(terrain),
                   asset(scene), asset(accounts), asset(levels), asset(equipment)};
-    for (auto const& path : {result.terrain, result.scene, result.accounts, result.levels, result.equipment}) {
+    auto protect = [&](fs::path const& path) {
         if (detail::sameFile(path, result.database) || detail::sameFile(path, result.log))
             throw std::runtime_error("Cannot write to a configured input");
         if (!result.database.empty()) {
@@ -122,6 +125,21 @@ Config Config::load(fs::path const& file) {
                 if (detail::sameFile(sidecar, path))
                     throw std::runtime_error("Path reserved for SQLite");
             }
+        }
+    };
+    for (auto const& path : {result.terrain, result.scene, result.accounts, result.levels, result.equipment})
+        protect(path);
+    if (!combat.empty()) {
+        result.combat = fs::canonical(location.parent_path() / fs::path{std::u8string(combat.begin(),combat.end())});
+        if (result.accounts.empty() || result.combat / "levels.json" != result.levels ||
+            result.combat / "equipment.json" != result.equipment)
+            throw std::runtime_error("Combat requires character mode with levels.json and equipment.json in its directory");
+        for (auto name : {"combat.json","gear.json","damage-extra.json","attribute-perks.json","crafting.json",
+                          "mastery.sqlite","ability-rules.sqlite"}) {
+            auto path = result.combat / name;
+            protect(path);
+            if (path.extension() == ".sqlite")
+                for (auto suffix : {"-journal","-wal","-shm"}) protect(fs::path(path) += suffix);
         }
     }
     if (detail::sameFile(result.scene, result.terrain))

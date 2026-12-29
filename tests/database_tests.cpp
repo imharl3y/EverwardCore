@@ -52,7 +52,7 @@ void roundTrip(Connection const& where, fs::path const& sqlRoot) {
     {
         Database db(where, sqlRoot);
         reject([&] { db.save({}); }, "Unmigrated writer succeeded");
-        require(db.migrate() == 6, "Expected a fresh database");
+        require(db.migrate() == 11, "Expected a fresh database");
         require(db.migrate() == 0, "Migrations repeated");
         require(db.load() == Checkpoint{}, "Incorrect initial state");
         db.save({3, {b, a}});
@@ -130,6 +130,24 @@ void roundTrip(Connection const& where, fs::path const& sqlRoot) {
     db.save(bound);
     reject([&] { stale.save(bound); }, "Stale profile writer succeeded");
     require(stale.load("terrain/scene") == bound, "Unequip did not persist");
+    saved.mastery[4000000000u] = {2,45,{10,3900000000u},{0,3900000000u,0}};
+    auto& fight = bound.battle;
+    fight.players[a.id] = {124.25,70.5,30,0,67,13,7,1,{1.25,2,3},{{"strike",314}}};
+    fight.enemies[b.id] = {"Dummy",1,12,a.id,1234,0,25};
+    fight.pending.push_back({a.id,b.id,207,4000000000u,25,200,3.5,0.25,1.5});
+    db.save(bound);
+    require(stale.load("terrain/scene") == bound, "Combat did not persist");
+    changed = bound;
+    changed.battle.pending[0].source = b.id;
+    reject([&]{ db.save(changed); }, "Enemy claimed a character attack");
+    changed = bound;
+    changed.profiles.at(a.id).mastery.begin()->second.slots[0] = 33;
+    reject([&]{ db.save(changed); }, "Unowned ability assigned");
+    require(stale.load("terrain/scene") == bound, "Invalid battle corrupted checkpoint");
+    fight.pending.clear();
+    fight.players.at(a.id).cooldowns.clear();
+    db.save(bound);
+    require(stale.load("terrain/scene") == bound, "Resolved strike returned");
 }
 
 void sqliteChecks(fs::path const& root) {

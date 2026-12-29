@@ -21,6 +21,7 @@ public:
                          std::filesystem::path const& scene = {},
                          std::vector<Box> boxes = {});
     [[nodiscard]] Kinematics place(Vec3 feet) const;
+    [[nodiscard]] bool clear(Vec3 from, Vec3 to) const;
     [[nodiscard]] Kinematics advance(Kinematics state) const;
     [[nodiscard]] Terrain const& terrain() const { return terrain_; }
     [[nodiscard]] Scene const* scene() const { return scene_.get(); }

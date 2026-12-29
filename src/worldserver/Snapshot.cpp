@@ -2,6 +2,7 @@
 #include "common/Accounts.hpp"
 #include "game/Inventory.hpp"
 #include "game/Levels.hpp"
+#include "game/Combat.hpp"
 
 #ifdef EVERWARD_WINSQLITE
 #include <winsqlite/winsqlite3.h>
@@ -49,13 +50,52 @@ std::string field(sqlite3_stmt* row, int column) {
     return value;
 }
 
+Vitals readVitals(sqlite3* db, Character const& c, int maximum) {
+    auto spawn = prepare(db, "SELECT json_extract(spawn,'$.x'),json_extract(spawn,'$.y'),"
+                            "json_extract(spawn,'$.z') FROM local_runtime_state WHERE singleton=1");
+    if (!next(spawn.get())) throw std::runtime_error("Missing spawn");
+    Vitals v;
+    v.home = {number(spawn.get(),0),number(spawn.get(),1),number(spawn.get(),2)};
+    v.health = maximum;
+    auto exists = prepare(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_combat'");
+    if (!next(exists.get())) return v;
+    auto supported = prepare(db,"SELECT json_extract(state,'$.version')=1 AND json_type(state,'$.players')='object'"
+                                " FROM local_combat WHERE singleton=1");
+    if (!next(supported.get()) || sqlite3_column_int(supported.get(),0) != 1)
+        throw std::runtime_error("Invalid local combat state");
+    auto q = prepare(db,R"sql(
+        SELECT json_extract(p.value,'$.health'),json_extract(p.value,'$.cooldown'),
+               json_extract(p.value,'$.respawn_tick'),json_extract(p.value,'$.heal_tick'),
+               json_extract(p.value,'$.kills'),json_extract(p.value,'$.deaths')
+        FROM local_combat c, json_each(c.state,'$.players') p WHERE c.singleton=1 AND p.key=?
+    )sql");
+    auto row = q.get();
+    if (sqlite3_bind_text(row,1,c.uuid.c_str(),-1,SQLITE_TRANSIENT) != SQLITE_OK)
+        throw std::runtime_error("Cannot query vitals");
+    if (!next(row)) return v;
+    auto counter = [&](int col) {
+        if (sqlite3_column_type(row,col) != SQLITE_INTEGER || sqlite3_column_int64(row,col) < 0)
+            throw std::runtime_error("Invalid combat counter");
+        return sqlite3_column_int64(row,col);
+    };
+    v.health = number(row,0);
+    v.attackReady = counter(1);
+    v.respawn = counter(2);
+    v.healAt = counter(3);
+    v.kills = counter(4);
+    v.deaths = counter(5);
+    if (next(row) || !(v.health >= 0 && v.health < 1e7)) throw std::runtime_error("Invalid player vitals");
+    return v;
+}
+
 void importProfiles(sqlite3* db, Checkpoint& result, ImportRules const& rules) {
     auto identity = prepare(db, "SELECT id,uuid,owner FROM characters WHERE deleted_at IS NULL ORDER BY id");
     auto records = prepare(db, R"sql(
         SELECT system,data,
             CASE WHEN system='inventory' THEN json_type(data,'$.currency') END,
             CASE WHEN system='inventory' THEN json_extract(data,'$.currency') END
-        FROM character_state WHERE character_id=? AND system IN ('inventory','loadouts','tradeskill','attributes')
+        FROM character_state WHERE character_id=? AND (system IN ('inventory','loadouts','tradeskill','attributes')
+              OR (? AND system='abilities'))
     )sql");
     for (auto const& e : result.entities) {
         auto row = identity.get();
@@ -67,7 +107,8 @@ void importProfiles(sqlite3* db, Checkpoint& result, ImportRules const& rules) {
         c.owner = field(row, 2);
         c.accountRef = rules.accounts.binding(c.owner);
         auto state = records.get();
-        if (sqlite3_reset(state) != SQLITE_OK || sqlite3_bind_int64(state, 1, e.id) != SQLITE_OK)
+        if (sqlite3_reset(state) != SQLITE_OK || sqlite3_bind_int64(state, 1, e.id) != SQLITE_OK ||
+            sqlite3_bind_int(state, 2, rules.combat ? 1 : 0) != SQLITE_OK)
             throw std::runtime_error("Cannot query character records");
         std::map<std::string, std::string> docs;
         while (next(state)) {
@@ -86,6 +127,10 @@ void importProfiles(sqlite3* db, Checkpoint& result, ImportRules const& rules) {
         validateCharacter(c);
         rules.levels.validate(c);
         rules.equipment.validate(c.inventory);
+        if (rules.combat) {
+            rules.combat->mastery().read(c,docs["tradeskill"],docs["abilities"]);
+            result.battle.players.emplace(c.id,readVitals(db,c,rules.combat->damage().maxHealth(c,rules.levels)));
+        }
         if (!result.profiles.emplace(c.id, std::move(c)).second)
             throw std::runtime_error("Duplicate profile");
     }

@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <compare>
+#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -68,7 +69,7 @@ public:
     // step() is the deterministic manual clock. advance() translates elapsed
     // time into steps, limiting catch-up while retaining the fractional tick.
     void step();
-    AdvanceResult advance(std::chrono::nanoseconds elapsed);
+    AdvanceResult advance(std::chrono::nanoseconds elapsed, std::function<void()> const& afterStep = {});
     [[nodiscard]] std::chrono::nanoseconds untilNextStep() const noexcept;
     [[nodiscard]] std::uint64_t tick() const noexcept { return tick_; }
 

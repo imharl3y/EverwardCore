@@ -96,11 +96,11 @@ int Characters::arity(std::string_view action) {
     return -1;
 }
 
-Checkpoint Characters::importSnapshot(std::filesystem::path const& file) const {
+Checkpoint Characters::importSnapshot(std::filesystem::path const& file, Combat const* combat) const {
     if (!accounts_) throw std::runtime_error("Character import requires account and rule files");
     Levels levels(config_.levels);
     EquipmentRules equipment(config_.equipment);
-    ImportRules rules{*accounts_, levels, equipment};
+    ImportRules rules{*accounts_, levels, equipment, combat};
     return readSnapshot(file, &rules);
 }
 
@@ -128,6 +128,11 @@ void Characters::authorize(Id id) {
         if (owner_.empty()) login();
         if (!owns(it->second)) deny();
     }
+}
+
+void Characters::requirePlayer(Id id) {
+    authorize(id);
+    if (!profiles_.contains(id)) deny();
 }
 
 void Characters::recheck() const {

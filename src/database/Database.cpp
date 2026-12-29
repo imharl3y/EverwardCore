@@ -1,5 +1,6 @@
 #include "database/Driver.hpp"
 #include "database/Profiles.hpp"
+#include "database/BattleStore.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -38,7 +39,7 @@ std::vector<Migration> scripts(std::filesystem::path const& root) {
     for (auto const& entry : std::filesystem::directory_iterator(root))
         if (entry.is_regular_file() && entry.path().extension() == ".sql") paths.push_back(entry.path());
     std::sort(paths.begin(), paths.end());
-    if (paths.size() < 6) throw std::runtime_error("Missing core migrations");
+    if (paths.size() < 11) throw std::runtime_error("Missing core migrations");
     std::vector<Migration> result;
     for (auto const& path : paths) {
         auto name = path.filename().string();
@@ -90,6 +91,8 @@ void db::checkTables(Rows const& tables) {
         names.erase("everward_map");
         names.erase("everward_characters");
         names.erase("everward_items");
+        for (auto table : {"everward_mastery","everward_vitals","everward_enemies","everward_cooldowns","everward_impacts"})
+            names.erase(table);
         if (names.empty()) return;
     }
     throw std::runtime_error("Refusing non-Everward database. Use a separate, empty database.");
@@ -102,6 +105,7 @@ struct Database::Impl {
     bool ready = false;
     std::string mapId{};
     Profiles saved{};
+    Battle battle{};
     bool loaded{};
 
     Driver& checked() const {
@@ -150,6 +154,7 @@ std::size_t Database::migrate() {
     state(driver);
     driver.query("SELECT id, name, x, y, z FROM everward_entities WHERE 1 = 0");
     db::verifyProfileSchema(driver);
+    db::verifyBattleSchema(driver);
     if (sqliteUpgrade) sqliteUpgrade->commit();
     impl_->ready = true;
     return files.size() - installed.size();
@@ -168,9 +173,12 @@ Checkpoint Database::load(std::string const& mapId) {
         World::validate(entity);
     }
     snapshot.profiles = db::readProfiles(driver);
+    db::readBattle(driver, snapshot);
+    db::checkBattle(snapshot, {});
     db::checkProfiles(snapshot, {});
     reader.commit();
     impl_->saved = snapshot.profiles;
+    impl_->battle = snapshot.battle;
     impl_->mapId = mapId;
     impl_->revision = revision;
     impl_->loaded = true;
@@ -181,6 +189,8 @@ void Database::save(Checkpoint const& snapshot) {
     auto& driver = impl_->checked();
     if (!impl_->loaded) throw std::logic_error("Load the world before saving");
     db::checkProfiles(snapshot, impl_->saved);
+    db::checkBattle(snapshot, impl_->battle);
+    auto nextBattle = snapshot.battle;
     auto next = snapshot.profiles;
     if (snapshot.tick > World::maxTick) throw std::invalid_argument("Tick out of range");
     for (auto const& entity : snapshot.entities) World::validate(entity);
@@ -195,10 +205,12 @@ void Database::save(Checkpoint const& snapshot) {
     auto insert = driver.prepare("INSERT INTO everward_entities (id, name, x, y, z) VALUES (?, ?, ?, ?, ?)");
     for (auto const& e : snapshot.entities) insert->execute({e.id, e.name, e.x, e.y, e.z});
     db::writeProfiles(driver, impl_->saved, next);
+    db::writeBattle(driver, impl_->saved, impl_->battle, snapshot);
     driver.prepare("UPDATE everward_world SET tick = ?, revision = ? WHERE singleton = 1")
         ->execute({static_cast<Integer>(snapshot.tick), revision + 1});
     writer.commit();
     impl_->saved.swap(next);
+    impl_->battle = std::move(nextBattle);
     ++impl_->revision;
 }
 

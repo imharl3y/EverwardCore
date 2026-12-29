@@ -44,6 +44,30 @@ SweepResult PhysicalMap::trace(Vec3 p, Vec3 delta) const {
     return sweep(p, delta, faces, boxes_, radius, height);
 }
 
+// Chest-height sight line, with a narrow swept probe for static collision.
+bool PhysicalMap::clear(Vec3 a, Vec3 b) const {
+    a.z += 1;
+    b.z += 1;
+    Vec3 d{b.x-a.x,b.y-a.y,b.z-a.z};
+    auto distance = std::hypot(d.x,d.y,d.z);
+    if (!(distance <= World::regionSize)) return false;
+    int samples = static_cast<int>(std::ceil(distance * 4));
+    for (int i = 1; i < samples; ++i) {
+        auto f = static_cast<double>(i) / samples;
+        if (terrain_.height(a.x+f*d.x,a.y+f*d.y) > a.z+f*d.z) return false;
+    }
+    std::vector<Triangle> faces;
+    constexpr double pad = 0.01;
+    if (scene_)
+        faces = scene_->nearby({std::min(a.x,b.x)-pad,std::min(a.y,b.y)-pad,std::min(a.z,b.z)-pad},
+                               {std::max(a.x,b.x)+pad,std::max(a.y,b.y)+pad,std::max(a.z,b.z)+pad});
+    try {
+        return sweep(a,d,faces,boxes_,pad,pad).normals.empty();
+    } catch (std::invalid_argument const&) {
+        return false;
+    }
+}
+
 Kinematics PhysicalMap::place(Vec3 p) const {
     if (!std::isfinite(p.z))
         throw std::invalid_argument("Expected a finite altitude");

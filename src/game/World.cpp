@@ -278,7 +278,7 @@ void World::step() {
     simulate(1);
 }
 
-AdvanceResult World::advance(std::chrono::nanoseconds elapsed) {
+AdvanceResult World::advance(std::chrono::nanoseconds elapsed, std::function<void()> const& afterStep) {
     if (elapsed.count() < 0)
         throw std::invalid_argument("Elapsed time cannot be negative");
     // Keep fractional ticks exactly. Rounding a 1/30 s period to integer
@@ -287,7 +287,13 @@ AdvanceResult World::advance(std::chrono::nanoseconds elapsed) {
     auto phase = phase_ + (ns % nanosPerSecond) * ticksPerSecond;
     auto due = (ns / nanosPerSecond) * ticksPerSecond + phase / nanosPerSecond;
     auto steps = (std::min)(due, maxCatchUp);
-    simulate(steps);
+    if (afterStep) {
+        if (steps > maxTick - tick_) throw std::overflow_error("World tick overflow");
+        for (std::uint64_t i = 0; i < steps; ++i) {
+            step();
+            afterStep();
+        }
+    } else simulate(steps);
     phase_ = phase % nanosPerSecond;
     return {steps, due - steps};
 }

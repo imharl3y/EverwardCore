@@ -2,6 +2,7 @@
 
 #include "game/World.hpp"
 #include "game/Character.hpp"
+#include "game/Battle.hpp"
 #include <filesystem>
 #include <memory>
 
@@ -13,6 +14,7 @@ struct Checkpoint {
     std::uint64_t tick{};
     std::vector<Entity> entities;
     Profiles profiles{};
+    Battle battle{};
     bool operator==(Checkpoint const&) const = default;
 };
 

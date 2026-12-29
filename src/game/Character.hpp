@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace everward {
 
@@ -20,6 +21,14 @@ struct Inventory {
     bool operator==(Inventory const&) const = default;
 };
 
+struct MasteryState {
+    int rank{};
+    std::int64_t xp{};
+    std::vector<std::uint32_t> bought;
+    std::array<std::uint32_t, 3> slots{};
+    bool operator==(MasteryState const&) const = default;
+};
+
 struct Character {
     std::int64_t id{};
     std::string uuid, owner;
@@ -29,6 +38,7 @@ struct Character {
     Inventory inventory;
     std::int64_t rested{};
     std::string accountRef{};
+    std::map<std::uint32_t, MasteryState> mastery{};
     bool operator==(Character const&) const = default;
 };
 

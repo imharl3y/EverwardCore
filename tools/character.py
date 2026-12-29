@@ -1,4 +1,16 @@
-"""Sign in through the local Python account service for one native CLI request."""
+"""Sign in through the local Python account service for one native CLI request.
+
+Run python -B tools/character.py to list your characters. The helper prefers
+configs/phase6.local.conf and falls back to configs/phase5.local.conf for
+earlier actions. It prompts for credentials in your terminal and passes the
+one-request session token to worldserver on standard input.
+
+For example, python -B tools/character.py mastery 1 24 lists the first
+equipped weapon's progress and available nodes for character 1. Combat uses
+weapon slots 24 and 25, bar indices 0 through 2 and attack kinds light,
+heavy or charged. Use node 0 with bind to clear a slot. The grant-item,
+grant-xp, spawn-enemy and enemy commands require rank 3.
+"""
 import argparse
 import getpass
 from pathlib import Path
@@ -7,8 +19,18 @@ import sys
 import warnings
 
 CORE = Path(__file__).resolve().parents[1]
-COMMANDS = ("characters", "create", "profile", "inventory", "bag-move", "equip", "unequip",
-            "spend", "respec", "grant-item", "grant-xp", "body", "walk", "jump")
+CHARACTER = {
+    "characters": "", "create": "NAME X Y Z", "profile": "ID", "inventory": "ID",
+    "bag-move": "ID FROM TO COUNT UUID", "equip": "ID BAG SLOT UUID", "unequip": "ID SLOT UUID",
+    "spend": "ID ATTRIBUTE COUNT", "respec": "ID", "grant-item": "ID DEFINITION COUNT",
+    "grant-xp": "ID AMOUNT", "body": "ID", "walk": "ID VX VY TICKS", "jump": "ID VX VY TICKS",
+}
+COMBAT = {
+    "combat": "ID", "mastery": "ID SLOT", "learn": "ID SLOT NODE", "bind": "ID SLOT INDEX NODE",
+    "attack": "ID TARGET SLOT KIND", "cast": "ID TARGET SLOT INDEX", "respawn": "ID",
+    "spawn-enemy": "ID BASE LV X Y Z", "enemy": "ID",
+}
+COMMANDS = CHARACTER | COMBAT
 
 
 def request(service, executable, config, action, arguments, name, password):
@@ -21,15 +43,21 @@ def request(service, executable, config, action, arguments, name, password):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=COMMANDS, nargs="?", default="characters")
+    actions = "\n".join(f"  {name:16} {args}".rstrip() for name, args in COMMANDS.items())
+    parser = argparse.ArgumentParser(description=__doc__, epilog=actions,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("action", choices=COMMANDS, nargs="?", default="characters", metavar="ACTION")
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if len(args.arguments) != len(COMMANDS[args.action].split()):
+        parser.error(f"Expected {args.action} {COMMANDS[args.action]}".rstrip())
     executable = CORE / ("build-win/Release/worldserver.exe" if sys.platform == "win32" else "build/worldserver")
-    config = CORE / "configs/phase5.local.conf"
+    config = CORE / "configs/phase6.local.conf"
+    if not config.exists() and args.action in CHARACTER:
+        config = CORE / "configs/phase5.local.conf"
     service_file = CORE.parent / "server/accounts.py"
     if not all(path.is_file() for path in (service_file, config, executable)):
-        parser.error("Needs the parent server checkout, phase5.local.conf and a native Release build")
+        parser.error(f"Needs the parent server checkout, {config.name} and a native Release build")
     sys.path.insert(0, str(CORE.parent))
     from server.accounts import Accounts, Refused
 

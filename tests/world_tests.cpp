@@ -100,7 +100,9 @@ void clockAndMotion() {
     check(world.advance(66'666'666ns).steps == 2);
     check(world.tick() == 3);
     rejects([&] { world.advance(-1ns); });
-    auto gap = world.advance(1010ms);
+    std::uint64_t seen = world.tick();
+    auto gap = world.advance(1010ms,[&]{ check(world.tick() == ++seen); });
+    check(seen == 8);
     check(gap.steps == 5 && gap.dropped == 25 && world.tick() == 8);
     check(world.untilNextStep() == 23'333'334ns);
     check(world.advance(0ns).steps == 0);
