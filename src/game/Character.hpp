@@ -50,6 +50,17 @@ struct TradeProgress {
     bool operator==(TradeProgress const&) const = default;
 };
 
+struct QuestState {
+    std::map<std::uint32_t,std::map<int,int>> active;
+    std::set<std::uint32_t> completed;
+    std::set<std::string> achievements;
+    std::vector<std::uint32_t> pinned;
+    std::int64_t azoth{};
+    std::map<int,TradeProgress> standing;
+    std::vector<int> autopin;
+    bool operator==(QuestState const&) const = default;
+};
+
 struct Character {
     std::int64_t id{};
     std::string uuid, owner;
@@ -64,6 +75,7 @@ struct Character {
     std::set<std::uint32_t> firstCrafts{};
     std::map<std::uint32_t,std::pair<int,std::int64_t>> craftCooldowns{};
     std::map<std::string,std::map<int,Item>> storage{};
+    QuestState quests{};
     bool operator==(Character const&) const = default;
 };
 

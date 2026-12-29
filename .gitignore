@@ -36,3 +36,6 @@ loot.json
 stations.json
 gathering-items.json
 fishing-items.json
+quest-items.json
+npcs.json
+quests.json

@@ -52,7 +52,7 @@ void roundTrip(Connection const& where, fs::path const& sqlRoot) {
     {
         Database db(where, sqlRoot);
         reject([&] { db.save({}); }, "Unmigrated writer succeeded");
-        require(db.migrate() == 22, "Expected a fresh database");
+        require(db.migrate() == 28, "Expected a fresh database");
         require(db.migrate() == 0, "Migrations repeated");
         require(db.load() == Checkpoint{}, "Incorrect initial state");
         db.save({3, {b, a}});
@@ -220,6 +220,36 @@ void roundTrip(Connection const& where, fs::path const& sqlRoot) {
     work.depleted.clear();
     db.save(bound);
     require(stale.load("terrain/scene") == bound, "Deleted jobs or depleted nodes reappeared");
+    fight.questCatalog = newUuid();
+    auto& journal = saved.quests;
+    journal.active = {{UINT32_MAX,{{0,1},{3,4}}},{5,{}}};
+    journal.completed = {7,12};
+    journal.achievements = {"bear_hunter","quest_1"};
+    journal.pinned = {UINT32_MAX,5};
+    journal.standing[4] = {20,1900};
+    journal.azoth = 400;
+    journal.autopin = {1,1,0,1};
+    db.save(bound);
+    require(stale.load("terrain/scene") == bound, "Quest journal lost on restart");
+    changed = bound;
+    changed.battle.questCatalog = newUuid();
+    reject([&]{ db.save(changed); }, "Changed quest catalog");
+    changed = bound;
+    changed.profiles.at(a.id).quests.pinned.push_back(5);
+    reject([&]{ db.save(changed); }, "Duplicate quest pin");
+    changed = bound;
+    changed.profiles.at(a.id).quests.completed.clear();
+    reject([&]{ db.save(changed); }, "Completion history discarded");
+    changed = bound;
+    changed.profiles.at(a.id).quests.active[5][1] = -1;
+    reject([&]{ db.save(changed); }, "Negative objective count");
+    journal.active.clear();
+    journal.pinned.clear();
+    journal.completed.insert(UINT32_MAX);
+    saved.currency += 1;
+    db.save(bound);
+    reject([&]{ stale.save(changed); }, "Stale journal restored");
+    require(stale.load("terrain/scene") == bound, "Quest turn-in did not persist");
 }
 
 void sqliteChecks(fs::path const& root) {

@@ -1,4 +1,5 @@
 #include "game/Combat.hpp"
+#include "game/Quests.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -203,6 +204,7 @@ void Combat::strike(Impact const& hit) {
     auto before = maximum(hit.source);
     auto awarded = stats.xp > 0 ? levels_.award(c,stats.xp) : 0;
     if (stats.xp > 0) mastery_.award(c,hit.pool,stats.xp);
+    if (quests_ && !c.quests.active.empty()) quests_->killed(c,e.base);
     resize(hit.source,before);
     emit_("combat.kill","id="+to_string(hit.source)+" target="+to_string(hit.target)+
           " xp="+to_string(awarded)+" base_xp="+to_string(stats.xp));
@@ -220,6 +222,7 @@ void Combat::retaliate(Id id, Enemy& e) {
     emit_("combat.incoming","id="+to_string(actor)+" source="+to_string(id)+" damage="+to_string(stats.damage));
     if (v.health > 0) return;
     increment(v.deaths);
+    if (quests_) quests_->died(characters_.at(actor));
     v.respawn = after(damage_.respawnTicks());
     world_.setVelocity(actor,0,0,0);
     if (encounters_) encounters_->clearTarget(actor);
@@ -258,6 +261,8 @@ void Combat::tick() {
             if (now >= v.respawn) respawn(id);
             continue;
         }
+        if (quests_ && battle_.population.participants.contains(id))
+            quests_->visit(characters_.at(id),point(world_.entity(id)));
         if (v.mana < 100 && now > v.manaAt) v.mana = std::min(100.,v.mana + 2./World::ticksPerSecond);
         if (now < v.healAt) continue;
         int top = maximum(id);

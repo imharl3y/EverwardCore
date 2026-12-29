@@ -1,5 +1,6 @@
 #include "game/Encounters.hpp"
 #include "game/Combat.hpp"
+#include "game/Quests.hpp"
 
 #include <algorithm>
 #include <array>
@@ -221,6 +222,7 @@ void Encounters::pickup(Id player, Id id) {
     auto map = combat_.world_.map();
     require(distance(from,to) <= 3 && (!map || map->clear(from,to)),"Drop too far away or obstructed");
     loot_.take(combat_.characters_.at(player),it->second.items);
+    if (combat_.quests_) combat_.quests_->refresh(combat_.characters_.at(player));
     state_.bags.erase(it);
     combat_.emit_("loot.pickup","id="+to_string(player)+" bag="+to_string(id));
 }

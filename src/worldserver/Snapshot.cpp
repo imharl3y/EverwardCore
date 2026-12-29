@@ -1,4 +1,5 @@
 #include "worldserver/Snapshot.hpp"
+#include "worldserver/QuestImport.hpp"
 #include "common/Accounts.hpp"
 #include "game/Inventory.hpp"
 #include "game/Levels.hpp"
@@ -96,7 +97,8 @@ void importProfiles(sqlite3* db, Checkpoint& result, ImportRules const& rules) {
             CASE WHEN system='inventory' THEN json_type(data,'$.currency') END,
             CASE WHEN system='inventory' THEN json_extract(data,'$.currency') END
         FROM character_state WHERE character_id=? AND (system IN ('inventory','loadouts','tradeskill','attributes')
-              OR (? AND system='abilities') OR (? AND system IN ('storage','crafting')))
+              OR (? AND system='abilities') OR (? AND system IN ('storage','crafting'))
+              OR (? AND system='objectives'))
     )sql");
     for (auto const& e : result.entities) {
         auto row = identity.get();
@@ -110,7 +112,8 @@ void importProfiles(sqlite3* db, Checkpoint& result, ImportRules const& rules) {
         auto state = records.get();
         if (sqlite3_reset(state) != SQLITE_OK || sqlite3_bind_int64(state, 1, e.id) != SQLITE_OK ||
             sqlite3_bind_int(state, 2, rules.combat ? 1 : 0) != SQLITE_OK ||
-            sqlite3_bind_int(state, 3, rules.trades ? 1 : 0) != SQLITE_OK)
+            sqlite3_bind_int(state, 3, rules.trades ? 1 : 0) != SQLITE_OK ||
+            sqlite3_bind_int(state, 4, rules.quests ? 1 : 0) != SQLITE_OK)
             throw std::runtime_error("Cannot query character records");
         std::map<std::string, std::string> docs;
         while (next(state)) {
@@ -126,6 +129,10 @@ void importProfiles(sqlite3* db, Checkpoint& result, ImportRules const& rules) {
         }
         c.inventory = readInventory(docs["inventory"], docs["loadouts"]);
         readProgress(c, docs["tradeskill"], docs["attributes"]);
+        if (rules.quests) {
+            readQuestProgress(c,docs["objectives"],rules.quests);
+            readQuestCurrencies(c,docs["tradeskill"]);
+        }
         validateCharacter(c);
         rules.levels.validate(c);
         rules.equipment.validate(c.inventory);

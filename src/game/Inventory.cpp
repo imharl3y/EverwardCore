@@ -256,7 +256,7 @@ EquipmentRules::EquipmentRules(std::filesystem::path const& file) {
         require(!rule.stack || rule.stack == stack, "Conflicting stack limits");
         rule.stack = stack;
     };
-    for (auto filename : {"loot.json", "gathering-items.json", "fishing-items.json"}) {
+    for (auto filename : {"loot.json", "gathering-items.json", "fishing-items.json", "quest-items.json"}) {
         auto path = file.parent_path() / filename;
         if (!std::filesystem::exists(path)) continue;
         auto drops = readFile(path);

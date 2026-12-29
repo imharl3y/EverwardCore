@@ -50,6 +50,8 @@ Config Config::load(fs::path const& file) {
     std::string population;
     bool tradesSeen = false;
     std::string trades;
+    bool questsSeen = false;
+    std::string quests;
     bool accountsSeen = false, levelsSeen = false, equipmentSeen = false;
     bool backendSeen = false, databaseSeen = false, logSeen = false;
     std::size_t number = 0;
@@ -96,6 +98,8 @@ Config Config::load(fs::path const& file) {
             assign(populationSeen, population);
         else if (key == "trades")
             assign(tradesSeen, trades);
+        else if (key == "quests")
+            assign(questsSeen, quests);
         else
             invalid(number, "Unknown configuration setting");
     }
@@ -145,8 +149,12 @@ Config Config::load(fs::path const& file) {
         throw std::runtime_error("Set trades to on or off");
     result.trades = trades == "on";
     if (result.trades && !result.population) throw std::runtime_error("Trades require population mode");
+    if (questsSeen && quests != "on" && quests != "off")
+        throw std::runtime_error("Set quests to on or off");
+    result.quests = quests == "on";
+    if (result.quests && !result.trades) throw std::runtime_error("Quests require trades mode");
     if (!result.equipment.empty())
-        for (auto name : {"loot.json","gathering-items.json","fishing-items.json"})
+        for (auto name : {"loot.json","gathering-items.json","fishing-items.json","quest-items.json"})
             protect(result.equipment.parent_path() / name);
     if (!combat.empty()) {
         result.combat = fs::canonical(location.parent_path() / fs::path{std::u8string(combat.begin(),combat.end())});
@@ -155,7 +163,7 @@ Config Config::load(fs::path const& file) {
             throw std::runtime_error("Combat requires character mode with levels.json and equipment.json in its directory");
         for (auto name : {"combat.json","gear.json","damage-extra.json","attribute-perks.json","crafting.json",
                           "mastery.sqlite","ability-rules.sqlite","population.sqlite","stations.json",
-                          "gathering.sqlite","trades.sqlite","fishing.sqlite"}) {
+                          "gathering.sqlite","trades.sqlite","fishing.sqlite","quests.sqlite","dialogue.sqlite"}) {
             auto path = result.combat / name;
             protect(path);
             if (path.extension() == ".sqlite")

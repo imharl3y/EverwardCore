@@ -26,7 +26,7 @@ struct GatherResult {
     std::uint32_t skill{};
     int xp{};
     std::int64_t regrowTick{};
-    std::string event;
+    std::string event, source;
 };
 
 // The world thread owns reservations and depletion. Completion rechecks

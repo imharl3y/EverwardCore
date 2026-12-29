@@ -4,6 +4,7 @@
 #include "worldserver/Snapshot.hpp"
 #include "worldserver/Characters.hpp"
 #include "worldserver/TradeCommands.hpp"
+#include "worldserver/QuestCommands.hpp"
 #include "game/Interest.hpp"
 #include "game/Combat.hpp"
 
@@ -30,7 +31,7 @@ namespace fs = std::filesystem;
 volatile std::sig_atomic_t stopping = 0;
 void stop(int) { stopping = 1; }
 
-constexpr auto help = R"(EverwardCore worldserver 0.6
+constexpr auto help = R"(EverwardCore worldserver 0.7
 worldserver [--config FILE] [--sql DIR] [--watch ID RADIUS] ACTION
   --migrate                        apply schema migrations
   --status                         read the saved tick and population
@@ -82,6 +83,16 @@ Trade actions require trades=on and ownership. Enter before gathering or fishing
   --storage ID KEY                 inspect stored stacks
   --deposit ID KEY SLOT COUNT UUID transfer from bag to a local shed
   --withdraw ID KEY SLOT COUNT UUID transfer from a local shed to bag
+Quest actions require quests=on and ownership. Enter before talking to an NPC.
+  --npcs ID RADIUS                 list nearby speakers and interaction ranges
+  --talk ID NPC [TOPIC]            talk to an NPC or choose an available response
+  --accept ID NPC QUEST            accept an offered quest
+  --journal ID                     list tracked, active and completed quests
+  --quest ID QUEST                 inspect objectives and base rewards
+  --pin ID QUEST                   track an active quest
+  --unpin ID QUEST                 stop tracking
+  --abandon ID QUEST               abandon an eligible quest
+  --turn-in ID NPC QUEST           return required items and claim rewards
 Simulation actions require ownership for protected character IDs.
   --spawn ID NAME X Y Z            add an entity and checkpoint
   --move ID X Y Z                  teleport to a valid placement and checkpoint
@@ -375,10 +386,11 @@ int execute(int argc, char** argv) {
     bool characterAction = Characters::arity(action) == count;
     bool combatAction = combatArity(action) == count;
     bool trading = tradeAction(action,count);
+    bool questing = questAction(action,count);
     if (observer && !travel && action != "--velocity" && action != "--ticks" &&
         action != "--run-for" && action != "--run")
         throw std::invalid_argument("Use --watch with a simulation action");
-    if (!(trading || combatAction || characterAction || (count == 0 && (action == "--status" || action == "--migrate" || action == "--run")) ||
+    if (!(questing || trading || combatAction || characterAction || (count == 0 && (action == "--status" || action == "--migrate" || action == "--run")) ||
           (count == 1 && (action == "--ticks" || importing ||
                           action == "--despawn" || action == "--run-for" || action == "--body")) ||
           (count == 2 && (action == "--region" || action == "--height")) ||
@@ -434,6 +446,12 @@ int execute(int argc, char** argv) {
     } else if (trading || !state.battle.work.catalog.empty()) {
         throw std::invalid_argument("Enable trades in the world config");
     }
+    std::unique_ptr<QuestCommands> quests;
+    if (cfg.quests) {
+        quests = std::make_unique<QuestCommands>(cfg.combat,world,*combat,*trades,state);
+    } else if (questing || !state.battle.questCatalog.empty()) {
+        throw std::invalid_argument("Enable quests in the world config");
+    }
     if (combat && (travel || action == "--move" || action == "--velocity" || action == "--despawn"))
         combat->requireAlive(number<CombatId>(argv[i]));
     if (trades && (travel || action == "--move" || action == "--velocity"))
@@ -453,6 +471,15 @@ int execute(int argc, char** argv) {
     }
     if (action == "--status") {
         streamStats(world, logger);
+        if (quests) {
+            std::size_t active{}, completed{};
+            for (auto& [id,c] : state.profiles) {
+                active += c.quests.active.size();
+                completed += c.quests.completed.size();
+            }
+            logger.info("quest.status","templates="+std::to_string(quests->journal().rules().quests.size())+
+                        " active="+std::to_string(active)+" completed="+std::to_string(completed));
+        }
         if (trades) logger.info("trade.status","jobs="+std::to_string(state.battle.work.jobs.size())+
                                 " depleted="+std::to_string(state.battle.work.depleted.size()));
         if (cfg.population) {
@@ -479,7 +506,12 @@ int execute(int argc, char** argv) {
         report(logger, rows);
         return 0;
     }
-    if (trading) {
+    if (questing) {
+        if (!quests->execute(characters,action,{argv+i,static_cast<std::size_t>(count)})) {
+            quests->report();
+            return 0;
+        }
+    } else if (trading) {
         if (!tradeCommand(*trades,characters,state,world,action,{argv+i,static_cast<std::size_t>(count)})) return 0;
     } else if (combatAction) {
         if (!fight(*combat,characters,state,world,action,argv+i)) return 0;
@@ -494,16 +526,19 @@ int execute(int argc, char** argv) {
             before = combat->maximum(actor);
         }
         if (!characters.execute(world, action, {argv+i, static_cast<std::size_t>(count)})) return 0;
+        if (actor && quests) quests->journal().refresh(state.profiles.at(actor));
         if (actor) combat->resize(actor,before);
         if (combat && action == "--create") combat->sync();
     } else if (importing) {
         if (world.tick() || world.size()) throw std::runtime_error("Import requires an empty, unticked world");
-        auto seed = action == "--import-characters" ? characters.importSnapshot(source,combat.get(),trades.get()) : readSnapshot(source);
+        auto seed = action == "--import-characters" ? characters.importSnapshot(source,combat.get(),trades.get(),
+                    quests ? &quests->journal().rules() : nullptr) : readSnapshot(source);
         world.restore(seed.tick, std::move(seed.entities));
         state.profiles = std::move(seed.profiles);
         state.battle = std::move(seed.battle);
         if (combat) combat->sync();
         if (trades) trades->sync();
+        if (quests) quests->sync();
     } else if (action == "--run" || action == "--run-for") {
         unsigned duration = 0;
         if (action == "--run-for") {
@@ -541,6 +576,7 @@ int execute(int argc, char** argv) {
     }
     characters.recheck();
     db->save({world.tick(), world.snapshot(), state.profiles, state.battle});
+    if (questing) quests->report();
     streamStats(world, logger);
     logger.info("world.saved", status(world));
     return 0;

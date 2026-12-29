@@ -11,6 +11,7 @@
 #include <random>
 
 namespace everward {
+class Quests;
 
 // Commands run on the world thread. Only the checkpoint contains mutable
 // gameplay state, including strikes that cross a save boundary.
@@ -27,6 +28,8 @@ public:
     void cast(CombatId actor, CombatId target, int slot, int index);
     void respawn(CombatId);
     int maximum(CombatId) const;
+    int level(CombatId id) const { return levels_.level(characters_.at(id)); }
+    void attach(Quests& quests) { quests_ = &quests; }
     void resize(CombatId, int oldMaximum);
     std::uint32_t pool(CombatId, int slot) const;
     Mastery const& mastery() const { return mastery_; }
@@ -44,6 +47,7 @@ private:
     Mastery mastery_;
     Abilities abilities_;
     Events emit_;
+    Quests* quests_{};
     // Recompute on import, character edits and XP awards, never per idle tick.
     std::map<CombatId,int> maxima_;
     std::mt19937 random_{std::random_device{}()};

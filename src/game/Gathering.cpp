@@ -324,7 +324,8 @@ GatherResult Gathering::finish(Character& c, Id id, std::string const& expectedT
         regrow = tick+delay;
     }
     c.inventory = std::move(next);
-    return {r.skill,r.xp,regrow,r.event};
+    auto& source = id >= carcass ? data.battle.enemies.at(spawnBase+(id-carcass)).base : r.name;
+    return {r.skill,r.xp,regrow,r.event,source};
 }
 
 } // namespace everward

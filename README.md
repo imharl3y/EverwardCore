@@ -1,4 +1,4 @@
-# EverwardCore 0.6
+# EverwardCore 0.7
 
 EverwardCore is a standalone C++23 simulation. The C++ process listens on no network ports and needs no game client, packet captures or recordings. The existing launcher still uses the Python server. The two worlds have separate databases and progress never syncs between them.
 
@@ -47,11 +47,17 @@ The design follows TrinityCore's separation of common utilities, persistence, ga
 
 The scheduler runs at 30 Hz with up to five catch-up steps per update. It reports dropped steps and saves every five seconds and on orderly shutdown. Each save replaces the full population in a transaction. Regions are 256 m squares in XY. Radius queries use XYZ. The catch-up limit, region size and save interval are implementation choices. Position, identity and world tick persist. Velocity resets at process exit. The local account service handles login. The C++ server validates sessions for its CLI. There is no game client transport in this build.
 
+## Phase 9 quests and dialogue
+
+See the [quest guide](docs/quests.md) for private rule exports, commands and coverage. Set `quests=on` in a separate Phase 9 world with trades enabled. Enter the simulation, locate a speaker with `npcs`, then use `talk` to see the topics and quests available to that character. Journal commands use the same owner session as combat and trades. Migrations 023–028 save objective progress, pins, completion history, achievements, Azoth and standing alongside inventory and XP.
+
+The native console operates on a separate save. Catalog counts include mission templates, gated quests and objectives with unsupported tasks. A fresh level-one character can speak to NPCs but has no verified starting quest in the current export.
+
 ## Phase 8 trade skills
 
 See the [trade guide](docs/trades.md) for setup, commands, tests and limits. Set `trades=on` in a separate population world with local rule exports. Use `tools/character.py` for owner-authorized gathering, skinning, ordinary fishing, crafting, refining and settlement storage. Migrations 017–022 save trade XP, recipe history, local storage, reservations and regrowth deadlines. A timed job survives a restart. Moving, leaving or dying interrupts it.
 
-The helper selects the newest available compatible local configuration. With a Phase 8 configuration present, use it for simulation ticks in the earlier examples too.
+The helper selects the newest compatible local configuration. Use the same configuration for manual ticks.
 
 ## Phase 7 population
 
@@ -150,7 +156,7 @@ Use `--import-characters` once with a closed backup and an empty database to res
 Use `tools/character.py --help` for command syntax. Use the same config for manual ticks. For example, with character 1 using a melee weapon in slot 24, select a valid creature key, level and clear coordinates within reach. The commands below assume those PowerShell variables are set and enemy ID 101 is unused.
 
 ```powershell
-$cfg = 8,7,6 | ForEach-Object { "configs/phase$_.local.conf" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+$cfg = 9,8,7,6 | ForEach-Object { "configs/phase$_.local.conf" } | Where-Object { Test-Path $_ } | Select-Object -First 1
 & $py -B tools/character.py combat 1
 & $py -B tools/character.py mastery 1 24
 & $py -B tools/character.py spawn-enemy 101 $creature $level $x $y $z
@@ -196,7 +202,7 @@ Migrations 005 and 006 add profile and item tables to SQLite and MySQL. Older en
 
 ### Using a launcher account
 
-In a nested Windows checkout with the existing Python account service, the optional helper prompts for the launcher account and password, signs in locally, pipes a short-lived session to a single native command, and logs that session out on exit. This uses the normal account service's login, rate limiting and token writes. The native server opens the account database read-only. The helper requires a Release build and checks local configurations from Phase 8 down to Phase 5 for earlier commands. Stop any continuous **EverwardCore** writer before making edits. The separate Python game server can stay running.
+In a nested Windows checkout with the existing Python account service, the optional helper prompts for the launcher account and password, signs in locally, pipes a short-lived session to a single native command, and logs that session out on exit. This uses the normal account service's login, rate limiting and token writes. The native server opens the account database read-only. The helper requires a Release build and checks local configurations from Phase 9 down to Phase 5 for earlier commands. Stop any continuous **EverwardCore** writer before making edits. The separate Python game server can stay running.
 
 ```powershell
 ..\.venv-win\Scripts\python.exe -B tools/character.py characters

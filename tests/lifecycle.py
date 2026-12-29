@@ -41,13 +41,19 @@ def test(exe, sql, root):
             INSERT INTO character_state VALUES (7,'local_position','{"version":1,"x":255,"y":0,"z":2}');
         """)
     before = source.read_bytes()
-    assert "applied=22" in invoke("--migrate")[-1]["message"]
+    assert "applied=28" in invoke("--migrate")[-1]["message"]
     assert "applied=0" in invoke("--migrate")[-1]["message"]
     assert snapshot() == (0, [])
     # Model a populated 0.1 database with the original three migrations.
     with closing(sqlite3.connect(output)) as db:
         db.executescript("""
             DROP TABLE everward_map;
+            DROP TABLE everward_standing;
+            DROP TABLE everward_achievements;
+            DROP TABLE everward_quest_tasks;
+            DROP TABLE everward_quests;
+            DROP TABLE everward_journals;
+            DROP TABLE everward_quest_world;
             DROP TABLE everward_jobs;
             DROP TABLE everward_depleted;
             DROP TABLE everward_storage;
@@ -69,7 +75,7 @@ def test(exe, sql, root):
             DELETE FROM everward_migrations WHERE version>=4;
             INSERT INTO everward_entities(id,name,x,y,z) VALUES (99,'Kept',1,2,3);
         """)
-    assert "applied=19" in invoke("--migrate")[-1]["message"]
+    assert "applied=25" in invoke("--migrate")[-1]["message"]
     assert snapshot() == (0, [(99, "Kept", 1, 2, 3)])
     invoke("--despawn", 99)
     invalid = root / "broken.sqlite"

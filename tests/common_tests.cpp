@@ -64,6 +64,7 @@ void configuration(fs::path const& root) {
     auto remote = parse("backend=mysql\nlog=\n");
     check(remote.backend == "mysql" && remote.database.empty() && remote.log.empty(), "MySQL environment defaults");
     for (auto text : {"", "# empty", "database=w", "backend=postgres", "backend=sqlite", "backend=sqlite\ndatabase=",
+                      "backend=mysql\nquests=yes", "backend=mysql\nquests=on", "backend=mysql\nquests=off\nquests=off",
                       "backend=mysql\ndatabase=ignored", "backend=mysql\npassword=do-not-log", "backend=mysql\nbad",
                       "backend=mysql\nlog=\nlog=other", "backend=mysql\nbackend=sqlite\ndatabase=db",
                       "backend=sqlite\ndatabase=world\ndatabase=world", "backend=sqlite\ndatabase=:memory:",

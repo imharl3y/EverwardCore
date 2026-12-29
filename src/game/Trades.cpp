@@ -1,4 +1,5 @@
 #include "game/Trades.hpp"
+#include "game/Quests.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -90,6 +91,7 @@ void Trades::publish(Character&& next, std::uint32_t skill, Id xp, std::string c
     auto id = next.id;
     if (xp) levels_.award(next,skills_.award(next,skill,xp),false);
     if (!event.empty()) levels_.award(next,skills_.event(event),false);
+    if (quests_ && !next.quests.active.empty()) quests_->refresh(next);
     storage_.validate(next);
     auto before = combat_.maximum(id);
     characters_.at(id) = std::move(next);
@@ -104,6 +106,8 @@ CraftResult Trades::craft(Id id, std::string const& station, std::uint32_t recip
     auto next = characters_.at(id);
     auto epoch = duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
     auto result = crafting_.craft(next,position(id),station,recipe,quantity,choices,epoch,random_);
+    if (quests_ && !next.quests.active.empty())
+        quests_->crafted(next,crafting_.recipe(recipe).name,quantity);
     publish(std::move(next),result.skill,result.xp);
     return result;
 }
@@ -112,8 +116,12 @@ void Trades::transfer(Id id, bool deposit, std::string const& town, int slot, in
     combat_.requireAlive(id);
     requireIdle(id);
     auto& c = characters_.at(id);
+    if (deposit && quests_ && c.inventory.bag.contains(slot))
+        check(!quests_->rules().missionItems.contains(c.inventory.bag.at(slot).definition),
+              "Quest items must remain in the bag");
     if (deposit) storage_.deposit(c,position(id),town,slot,count,uuid);
     else storage_.withdraw(c,position(id),town,slot,count,uuid);
+    if (quests_) quests_->refresh(c);
 }
 
 void Trades::finish(Id id, WorkOrder const& j) {
@@ -125,6 +133,8 @@ void Trades::finish(Id id, WorkOrder const& j) {
     } else {
         auto r = gathering_.finish(next,j.node,j.tool,random_);
         check(r.regrowTick > static_cast<Id>(world_.tick()),"Resource no longer available");
+        if (quests_ && !next.quests.active.empty())
+            quests_->gathered(next,r.source);
         publish(std::move(next),r.skill,r.xp,r.event);
         battle_.work.depleted[j.node] = r.regrowTick;
         emit_("trade.gathered","id="+to_string(id)+" node="+to_string(j.node)+" xp="+to_string(r.xp)+

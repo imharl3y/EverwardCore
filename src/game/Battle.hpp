@@ -95,6 +95,7 @@ struct Battle {
     std::vector<Impact> pending;
     PopulationState population{};
     WorkState work{};
+    std::string questCatalog{};
     bool operator==(Battle const&) const = default;
 };
 

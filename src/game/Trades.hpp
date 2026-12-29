@@ -13,6 +13,7 @@ class Trades {
 public:
     Trades(World const&, std::map<CombatId,Character>&, Battle&, Combat&, std::filesystem::path const&, Combat::Events);
     void sync();
+    void attach(Quests& quests) { quests_ = &quests; }
     void tick();
     void requireIdle(CombatId) const;
     bool reserved(CombatId node) const;
@@ -39,6 +40,7 @@ private:
     Crafting crafting_;
     std::optional<Fishing> fishing_;
     Combat::Events emit_;
+    Quests* quests_{};
     std::mt19937 random_{std::random_device{}()};
     Vec3 position(CombatId) const;
     void start(CombatId, WorkOrder);
