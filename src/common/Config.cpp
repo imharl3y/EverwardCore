@@ -44,6 +44,8 @@ Config Config::load(fs::path const& file) {
 
     std::string backend, database, log, terrain, scene;
     bool terrainSeen = false, sceneSeen = false;
+    std::string accounts, levels, equipment;
+    bool accountsSeen = false, levelsSeen = false, equipmentSeen = false;
     bool backendSeen = false, databaseSeen = false, logSeen = false;
     std::size_t number = 0;
     for (std::string line; std::getline(input, line);) {
@@ -77,8 +79,14 @@ Config Config::load(fs::path const& file) {
             assign(terrainSeen, terrain);
         else if (key == "scene")
             assign(sceneSeen, scene);
+        else if (key == "accounts")
+            assign(accountsSeen, accounts);
+        else if (key == "levels")
+            assign(levelsSeen, levels);
+        else if (key == "equipment")
+            assign(equipmentSeen, equipment);
         else
-            invalid(number, "Expected backend, database, log, terrain or scene");
+            invalid(number, "Unknown configuration setting");
     }
     if (!input.eof() || input.bad())
         throw std::runtime_error("Failed while reading configuration");
@@ -94,24 +102,37 @@ Config Config::load(fs::path const& file) {
         if (name.empty()) return {};
         auto path = fs::canonical(location.parent_path() / fs::path{std::u8string(name.begin(), name.end())});
         if (!fs::is_regular_file(path))
-            throw std::runtime_error("Expected a regular terrain or scene file");
+            throw std::runtime_error("Expected a regular input file");
         return path;
     };
     if (!scene.empty() && terrain.empty())
         throw std::runtime_error("A collision scene requires terrain");
-    Config result{resolve(location, database, false), resolve(location, log, true), backend, asset(terrain), asset(scene)};
-    for (auto const& path : {result.terrain, result.scene}) {
+    if ((!accounts.empty() || !levels.empty() || !equipment.empty()) &&
+        (accounts.empty() || levels.empty() || equipment.empty()))
+        throw std::runtime_error("Character mode requires accounts, levels and equipment");
+    Config result{resolve(location, database, false), resolve(location, log, true), backend, asset(terrain),
+                  asset(scene), asset(accounts), asset(levels), asset(equipment)};
+    for (auto const& path : {result.terrain, result.scene, result.accounts, result.levels, result.equipment}) {
         if (detail::sameFile(path, result.database) || detail::sameFile(path, result.log))
-            throw std::runtime_error("Cannot write to a map asset");
+            throw std::runtime_error("Cannot write to a configured input");
+        if (!result.database.empty()) {
+            for (auto suffix : {"-journal", "-wal", "-shm"}) {
+                auto sidecar = result.database;
+                sidecar += suffix;
+                if (detail::sameFile(sidecar, path))
+                    throw std::runtime_error("Path reserved for SQLite");
+            }
+        }
     }
     if (detail::sameFile(result.scene, result.terrain))
         throw std::runtime_error("Terrain and scene must be separate inputs");
-    if (!result.scene.empty()) {
+    for (auto const& inputDb : {result.scene, result.accounts}) {
+        if (inputDb.empty()) continue;
         for (auto suffix : {"-journal", "-wal", "-shm"}) {
-            auto sidecar = result.scene;
+            auto sidecar = inputDb;
             sidecar += suffix;
             if (detail::sameFile(sidecar, result.log) || detail::sameFile(sidecar, result.database))
-                throw std::runtime_error("Cannot write to a collision scene sidecar");
+                throw std::runtime_error("Cannot write to an input database sidecar");
         }
     }
     if (detail::sameFile(result.database, result.log))
@@ -120,8 +141,7 @@ Config Config::load(fs::path const& file) {
         for (auto suffix : {"-journal", "-wal", "-shm"}) {
             auto sidecar = result.database;
             sidecar += suffix;
-            if (detail::sameFile(sidecar, result.log) || detail::sameFile(sidecar, result.terrain) ||
-                detail::sameFile(sidecar, result.scene))
+            if (detail::sameFile(sidecar, result.log))
                 throw std::runtime_error("Path reserved for SQLite");
         }
     }

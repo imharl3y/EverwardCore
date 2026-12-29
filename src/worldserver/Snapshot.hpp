@@ -2,5 +2,13 @@
 #include "database/Database.hpp"
 
 namespace everward {
-Checkpoint readSnapshot(std::filesystem::path const& source);
+class Accounts;
+class Levels;
+class EquipmentRules;
+struct ImportRules {
+    Accounts const& accounts;
+    Levels const& levels;
+    EquipmentRules const& equipment;
+};
+Checkpoint readSnapshot(std::filesystem::path const& source, ImportRules const* rules = nullptr);
 }

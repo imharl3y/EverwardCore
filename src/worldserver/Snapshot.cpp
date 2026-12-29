@@ -1,4 +1,7 @@
 #include "worldserver/Snapshot.hpp"
+#include "common/Accounts.hpp"
+#include "game/Inventory.hpp"
+#include "game/Levels.hpp"
 
 #ifdef EVERWARD_WINSQLITE
 #include <winsqlite/winsqlite3.h>
@@ -34,9 +37,63 @@ double number(sqlite3_stmt* row, int col) {
         throw std::runtime_error("Invalid position coordinate");
     return sqlite3_column_double(row, col);
 }
+std::string field(sqlite3_stmt* row, int column) {
+    if (sqlite3_column_type(row, column) != SQLITE_TEXT)
+        throw std::runtime_error("Missing or invalid character field");
+    auto text = reinterpret_cast<char const*>(sqlite3_column_text(row, column));
+    auto size = sqlite3_column_bytes(row, column);
+    if (!text || size <= 0 || size > 16 * 1024 * 1024)
+        throw std::runtime_error("Empty or oversized character field");
+    std::string value(text, static_cast<std::size_t>(size));
+    if (value.find('\0') != value.npos) throw std::runtime_error("Invalid character text");
+    return value;
+}
+
+void importProfiles(sqlite3* db, Checkpoint& result, ImportRules const& rules) {
+    auto identity = prepare(db, "SELECT id,uuid,owner FROM characters WHERE deleted_at IS NULL ORDER BY id");
+    auto records = prepare(db, R"sql(
+        SELECT system,data,
+            CASE WHEN system='inventory' THEN json_type(data,'$.currency') END,
+            CASE WHEN system='inventory' THEN json_extract(data,'$.currency') END
+        FROM character_state WHERE character_id=? AND system IN ('inventory','loadouts','tradeskill','attributes')
+    )sql");
+    for (auto const& e : result.entities) {
+        auto row = identity.get();
+        if (!next(row) || sqlite3_column_int64(row, 0) != e.id)
+            throw std::runtime_error("Inconsistent character snapshot");
+        Character c;
+        c.id = e.id;
+        c.uuid = field(row, 1);
+        c.owner = field(row, 2);
+        c.accountRef = rules.accounts.binding(c.owner);
+        auto state = records.get();
+        if (sqlite3_reset(state) != SQLITE_OK || sqlite3_bind_int64(state, 1, e.id) != SQLITE_OK)
+            throw std::runtime_error("Cannot query character records");
+        std::map<std::string, std::string> docs;
+        while (next(state)) {
+            auto system = field(state, 0);
+            if (!docs.emplace(system, field(state, 1)).second)
+                throw std::runtime_error("Duplicate character record");
+            if (system == "inventory" && sqlite3_column_type(state, 2) != SQLITE_NULL) {
+                auto kind = field(state, 2);
+                if (kind == "integer" && sqlite3_column_type(state, 3) == SQLITE_INTEGER)
+                    c.currency = sqlite3_column_int64(state, 3);
+                else if (kind != "null") throw std::runtime_error("Invalid currency");
+            }
+        }
+        c.inventory = readInventory(docs["inventory"], docs["loadouts"]);
+        readProgress(c, docs["tradeskill"], docs["attributes"]);
+        validateCharacter(c);
+        rules.levels.validate(c);
+        rules.equipment.validate(c.inventory);
+        if (!result.profiles.emplace(c.id, std::move(c)).second)
+            throw std::runtime_error("Duplicate profile");
+    }
+    if (next(identity.get())) throw std::runtime_error("Unexpected character record");
+}
 } // namespace
 
-Checkpoint readSnapshot(std::filesystem::path const& file) {
+Checkpoint readSnapshot(std::filesystem::path const& file, ImportRules const* rules) {
     namespace fs = std::filesystem;
     if (!fs::is_regular_file(file)) throw std::runtime_error("Expected a closed SQLite snapshot");
     for (auto suffix : {"-shm", "-wal", "-journal"}) {
@@ -62,7 +119,7 @@ Checkpoint readSnapshot(std::filesystem::path const& file) {
     if (next(clock.get())) throw std::runtime_error("Ambiguous world clock");
 
     // Use the same spawn default as the source world for characters without a saved position.
-    // No account, session, equipment, capture or authentication fields are exported.
+    // Profiles are opt-in and must resolve against a trusted local account store.
     auto rows = prepare(raw, R"sql(
         WITH current AS (
             SELECT c.id,c.name,CASE WHEN p.character_id IS NULL THEN w.spawn ELSE p.data END AS pos
@@ -89,6 +146,7 @@ Checkpoint readSnapshot(std::filesystem::path const& file) {
             std::string(text, static_cast<std::size_t>(sqlite3_column_bytes(row, 1))),
             number(row, 2), number(row, 3), number(row, 4)});
     }
+    if (rules) importProfiles(raw, result, *rules);
     return result;
 }
 } // namespace everward

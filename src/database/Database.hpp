@@ -1,14 +1,18 @@
 #pragma once
 
 #include "game/World.hpp"
+#include "game/Character.hpp"
 #include <filesystem>
 #include <memory>
 
 namespace everward {
 
+using Profiles = std::map<std::int64_t, Character>;
+
 struct Checkpoint {
     std::uint64_t tick{};
     std::vector<Entity> entities;
+    Profiles profiles{};
     bool operator==(Checkpoint const&) const = default;
 };
 

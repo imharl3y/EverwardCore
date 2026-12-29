@@ -52,7 +52,7 @@ void roundTrip(Connection const& where, fs::path const& sqlRoot) {
     {
         Database db(where, sqlRoot);
         reject([&] { db.save({}); }, "Unmigrated writer succeeded");
-        require(db.migrate() == 4, "Expected a fresh database");
+        require(db.migrate() == 6, "Expected a fresh database");
         require(db.migrate() == 0, "Migrations repeated");
         require(db.load() == Checkpoint{}, "Incorrect initial state");
         db.save({3, {b, a}});
@@ -88,6 +88,48 @@ void roundTrip(Connection const& where, fs::path const& sqlRoot) {
     reject([&] { (void)stale.load(); }, "Loaded physical world without map");
     reject([&] { (void)stale.load("terrain/another"); }, "Loaded world with wrong scene");
     require(stale.load("terrain/scene") == bound, "Bound world did not reopen");
+    Character c;
+    c.id = a.id;
+    c.uuid = newUuid();
+    c.owner = "player";
+    c.accountRef = "1:1700000000";
+    c.xp = 2000000;
+    c.rested = 61000;
+    c.currency = 8000000000LL;
+    c.spent = {11, 12, 13, 14, 15};
+    c.reset = true;
+    Item sword{newUuid(), 22, 1, 600, 510, 1, {1,2,3,4,5}, 4294967295LL};
+    c.inventory.worn.emplace(25, sword);
+    c.inventory.bag.emplace(39, Item{newUuid(), 42, 31});
+    c.inventory.reserve.emplace(65535, Item{newUuid(), 7, 1});
+    bound.entities = {a, b};
+    bound.profiles.emplace(c.id, c);
+    stale.save(bound);
+    require(db.load("terrain/scene") == bound, "Profile or inventory lost on reload");
+    auto changed = bound;
+    changed.profiles.at(a.id).accountRef = "2:1700000000";
+    reject([&] { db.save(changed); }, "Account was replaced");
+    changed.profiles.clear();
+    reject([&] { db.save(changed); }, "Character ownership was dropped");
+    changed = bound;
+    changed.entities.erase(changed.entities.begin());
+    reject([&] { db.save(changed); }, "Orphaned profile");
+    changed = bound;
+    auto other = c;
+    other.id = b.id;
+    other.uuid = newUuid();
+    changed.profiles.emplace(b.id, other);
+    changed.profiles.at(a.id).xp += 1;
+    changed.entities[0].x += 1;
+    reject([&] { db.save(changed); }, "Duplicate item across characters");
+    require(db.load("terrain/scene") == bound, "Position or XP partially committed");
+    auto& saved = bound.profiles.at(a.id);
+    saved.currency -= 5000;
+    saved.inventory.worn.clear();
+    saved.inventory.bag.emplace(0, sword);
+    db.save(bound);
+    reject([&] { stale.save(bound); }, "Stale profile writer succeeded");
+    require(stale.load("terrain/scene") == bound, "Unequip did not persist");
 }
 
 void sqliteChecks(fs::path const& root) {

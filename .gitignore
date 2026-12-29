@@ -24,3 +24,9 @@ __pycache__/
 /maps/
 *.terrain
 *.pak
+/rules/
+levels.json
+gear.json
+equipment.json
+attribute-perks.json
+crafting.json

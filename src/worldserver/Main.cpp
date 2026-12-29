@@ -2,6 +2,7 @@
 #include "common/Logger.hpp"
 #include "common/OutputPath.hpp"
 #include "worldserver/Snapshot.hpp"
+#include "worldserver/Characters.hpp"
 #include "game/Interest.hpp"
 
 #include <charconv>
@@ -26,13 +27,27 @@ namespace fs = std::filesystem;
 volatile std::sig_atomic_t stopping = 0;
 void stop(int) { stopping = 1; }
 
-constexpr auto help = R"(EverwardCore worldserver 0.2
+constexpr auto help = R"(EverwardCore worldserver 0.3
 worldserver [--config FILE] [--sql DIR] [--watch ID RADIUS] ACTION
   --migrate                        apply schema migrations
   --status                         read the saved tick and population
   --region RX RY                   list entities by integer region indices
   --nearby X Y Z RADIUS            list entities within a sphere in metres
   --import-snapshot FILE           read standalone SQLite backup into an empty world
+  --import-characters FILE         import owner-bound profiles into an empty world
+Character actions require a valid session token via standard input.
+  --characters                     list this account's characters
+  --create NAME X Y Z              create a character owned by this account
+  --profile ID                     display level, XP, copper and attributes
+  --inventory ID                   list bag and equipped item instances
+  --bag-move ID FROM TO COUNT UUID move, split, merge or swap items
+  --equip ID BAG SLOT UUID         equip an item by instance
+  --unequip ID SLOT UUID           return equipment to the first free bag slot
+  --spend ID ATTRIBUTE COUNT       allocate points (0 CON, 1 FOC, 2 STR, 3 DEX, 4 INT)
+  --respec ID                      refund spent points and pay the level cost
+  --grant-item ID DEFINITION COUNT rank 3 only, own characters
+  --grant-xp ID AMOUNT             rank 3 only, own characters
+Simulation actions require ownership for protected character IDs.
   --spawn ID NAME X Y Z            add an entity and checkpoint
   --move ID X Y Z                  teleport to a valid placement and checkpoint
   --height X Y                     sample terrain in metres
@@ -123,7 +138,7 @@ void reportBody(World const& w, Logger& logger, std::int64_t id) {
     logger.info("world.body", out.str());
 }
 
-void run(World& w, Database& db, Monitor& monitor, unsigned duration) {
+void run(World& w, Database& db, Monitor& monitor, unsigned duration, Profiles const& profiles) {
     auto& logger = monitor.logger;
     std::signal(SIGINT, stop);
     std::signal(SIGTERM, stop);
@@ -142,7 +157,7 @@ void run(World& w, Database& db, Monitor& monitor, unsigned duration) {
         dropped += outcome.dropped;
         if (duration && now - start >= seconds(duration)) break;
         if (now >= nextSave) {
-            db.save({w.tick(), w.snapshot()});
+            db.save({w.tick(), w.snapshot(), profiles});
             logger.info("world.checkpoint", status(w) + " dropped=" + std::to_string(dropped));
             streamStats(w, logger);
             nextSave = now + seconds(5);
@@ -179,13 +194,15 @@ int execute(int argc, char** argv) {
     }
     fs::path config = "configs/worldserver.conf", sql = "sql";
     std::optional<Interest> observer;
+    std::optional<std::int64_t> observerId;
     int i = 1;
     while (i + 1 < argc) {
         std::string_view flag(argv[i]);
         if (flag == "--config") config = argv[i + 1];
         else if (flag == "--sql") sql = argv[i + 1];
         else if (flag == "--watch" && i + 2 < argc && !observer) {
-            observer.emplace(number<std::int64_t>(argv[i + 1]), number<double>(argv[i + 2]));
+            observerId = number<std::int64_t>(argv[i + 1]);
+            observer.emplace(*observerId, number<double>(argv[i + 2]));
             ++i;
         }
         else break;
@@ -195,11 +212,13 @@ int execute(int argc, char** argv) {
     std::string_view action(argv[i++]);
     auto count = argc - i;
     bool travel = action == "--walk" || action == "--jump";
+    bool importing = action == "--import-snapshot" || action == "--import-characters";
+    bool characterAction = Characters::arity(action) == count;
     if (observer && !travel && action != "--velocity" && action != "--ticks" &&
         action != "--run-for" && action != "--run")
         throw std::invalid_argument("Use --watch with a simulation action");
-    if (!((count == 0 && (action == "--status" || action == "--migrate" || action == "--run")) ||
-          (count == 1 && (action == "--ticks" || action == "--import-snapshot" ||
+    if (!(characterAction || (count == 0 && (action == "--status" || action == "--migrate" || action == "--run")) ||
+          (count == 1 && (action == "--ticks" || importing ||
                           action == "--despawn" || action == "--run-for" || action == "--body")) ||
           (count == 2 && (action == "--region" || action == "--height")) ||
           (count == 4 && (action == "--move" || action == "--nearby" || travel)) ||
@@ -211,12 +230,13 @@ int execute(int argc, char** argv) {
     if (!cfg.terrain.empty()) map = std::make_shared<PhysicalMap>(cfg.terrain, cfg.scene);
     if (!map && (travel || action == "--height" || action == "--body"))
         throw std::invalid_argument("Set terrain in the configuration to enable physics");
-    Checkpoint seed;
-    if (action == "--import-snapshot") {
-        auto source = fs::canonical(argv[i]);
+    fs::path source;
+    if (importing) {
+        if (action == "--import-snapshot" && !cfg.accounts.empty())
+            throw std::invalid_argument("Use --import-characters for an account-backed world");
+        source = fs::canonical(argv[i]);
         if (detail::sameFile(source, cfg.database) || detail::sameFile(source, cfg.log))
             throw std::runtime_error("Cannot write to source snapshot");
-        seed = readSnapshot(source);
     }
     Logger logger(cfg.log);
     Monitor monitor{logger, std::move(observer)};
@@ -226,6 +246,11 @@ int execute(int argc, char** argv) {
         logger.info("database.migrated", "backend=" + cfg.backend + " applied=" + std::to_string(applied));
     if (action == "--migrate") return 0;
     auto state = db->load(map ? map->identity() : "");
+    Characters characters(cfg, state.profiles);
+    characters.validate();
+    if (observerId) characters.authorize(*observerId);
+    if (travel || action == "--move" || action == "--velocity" || action == "--body")
+        characters.authorize(number<std::int64_t>(argv[i]));
     World world(map);
     world.restore(state.tick, std::move(state.entities));
     monitor.poll(world);
@@ -243,28 +268,36 @@ int execute(int argc, char** argv) {
     }
     if (action == "--status") {
         streamStats(world, logger);
-        logger.info("world.status", status(world));
+        logger.info("world.status", status(world) + " characters=" + std::to_string(state.profiles.size()));
         return 0;
     }
     if (action == "--region") {
-        report(logger, world.inRegion({number<std::int32_t>(argv[i]), number<std::int32_t>(argv[i+1])}));
+        auto rows = world.inRegion({number<std::int32_t>(argv[i]), number<std::int32_t>(argv[i+1])});
+        characters.filter(rows);
+        report(logger, rows);
         return 0;
     }
     if (action == "--nearby") {
-        report(logger, world.nearby(number<double>(argv[i]), number<double>(argv[i+1]),
-                                    number<double>(argv[i+2]), number<double>(argv[i+3])));
+        auto rows = world.nearby(number<double>(argv[i]), number<double>(argv[i+1]),
+                                 number<double>(argv[i+2]), number<double>(argv[i+3]));
+        characters.filter(rows);
+        report(logger, rows);
         return 0;
     }
-    if (action == "--import-snapshot") {
+    if (characterAction) {
+        if (!characters.execute(world, action, {argv+i, static_cast<std::size_t>(count)})) return 0;
+    } else if (importing) {
         if (world.tick() || world.size()) throw std::runtime_error("Import requires an empty, unticked world");
+        auto seed = action == "--import-characters" ? characters.importSnapshot(source) : readSnapshot(source);
         world.restore(seed.tick, std::move(seed.entities));
+        state.profiles = std::move(seed.profiles);
     } else if (action == "--run" || action == "--run-for") {
         unsigned duration = 0;
         if (action == "--run-for") {
             duration = number<unsigned>(argv[i]);
             if (duration == 0) throw std::invalid_argument("Duration must be positive");
         }
-        run(world, *db, monitor, duration);
+        run(world, *db, monitor, duration, state.profiles);
     } else if (action == "--ticks") {
         manual(world, monitor, argv[i]);
     } else if (travel) {
@@ -274,10 +307,13 @@ int execute(int argc, char** argv) {
         reportBody(world, logger, id);
     } else {
         auto id = number<std::int64_t>(argv[i]);
-        if (action == "--despawn") world.despawn(id);
-        else if (action == "--spawn")
+        if (action == "--despawn") {
+            if (state.profiles.contains(id)) throw std::invalid_argument("Cannot despawn a character");
+            world.despawn(id);
+        } else if (action == "--spawn") {
+            if (!cfg.accounts.empty()) throw std::invalid_argument("Use --create in character mode");
             world.spawn({id, argv[i+1], number<double>(argv[i+2]), number<double>(argv[i+3]), number<double>(argv[i+4])});
-        else {
+        } else {
             auto x = number<double>(argv[i+1]), y = number<double>(argv[i+2]), z = number<double>(argv[i+3]);
             if (action == "--move") world.move(id, x, y, z);
             else {
@@ -287,7 +323,8 @@ int execute(int argc, char** argv) {
             }
         }
     }
-    db->save({world.tick(), world.snapshot()});
+    characters.recheck();
+    db->save({world.tick(), world.snapshot(), state.profiles});
     streamStats(world, logger);
     logger.info("world.saved", status(world));
     return 0;

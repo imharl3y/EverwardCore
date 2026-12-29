@@ -103,6 +103,7 @@ public:
         }
         db_ = openFile(name, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
         exec("PRAGMA synchronous = FULL");
+        exec("PRAGMA foreign_keys = ON");
     }
 
     bool mysql() const override { return false; }

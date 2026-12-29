@@ -10,6 +10,7 @@ struct Config {
     std::filesystem::path log;       // empty selects stdout
     std::string backend;
     std::filesystem::path terrain, scene; // optional local read-only inputs
+    std::filesystem::path accounts, levels, equipment;
 
     [[nodiscard]] static Config load(std::filesystem::path const& file);
 };

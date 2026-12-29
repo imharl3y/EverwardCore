@@ -1,4 +1,4 @@
-# EverwardCore 0.2
+# EverwardCore 0.3
 
 EverwardCore is a standalone C++23 simulation. The C++ process listens on no network ports and needs no game client, packet captures or recordings. The existing launcher still uses the Python server. The two worlds have separate databases and progress never syncs between them.
 
@@ -39,10 +39,61 @@ The scout travels two metres in 30 ticks and crosses a region boundary. Both que
 | 2 | SQLite and optional MySQL drivers, ordered migrations, transactional checkpoints and stale writer detection | src/database, sql |
 | 3 | Single-owner world, deterministic stepping, real-time clock, entity creation and removal, movement and spatial queries | src/game |
 | 4 | Ground movement, gravity, jumping, swept collision, streamed terrain and static geometry, per-observer visibility | src/game, tests/physics.py |
+| 5 | Account-owned characters, persistent inventory, equipment and attributes | src/worldserver/Characters.cpp, src/game, src/database/Profiles.cpp |
 
 The design follows TrinityCore's separation of common utilities, persistence, game logic and a thin worldserver executable. The schema and implementation are independent. The build, default linear world and automated tests need no external game assets.
 
-The scheduler runs at 30 Hz with up to five catch-up steps per update. It reports dropped steps and saves every five seconds and on orderly shutdown. Each save replaces the full population in a transaction. Regions are 256 m squares in XY. Radius queries use XYZ. The catch-up limit, region size and save interval are implementation choices. Position, identity and world tick persist. Velocity resets at process exit. This build has no login, client transport or account ownership.
+The scheduler runs at 30 Hz with up to five catch-up steps per update. It reports dropped steps and saves every five seconds and on orderly shutdown. Each save replaces the full population in a transaction. Regions are 256 m squares in XY. Radius queries use XYZ. The catch-up limit, region size and save interval are implementation choices. Position, identity and world tick persist. Velocity resets at process exit. The local account service handles login. The C++ server validates sessions for its CLI. There is no game client transport in this build.
+
+## Phase 5 characters
+
+The default config still supports the original standalone simulation. For owned characters, create a separate `configs/phase5.local.conf`. An example for an EverwardCore checkout inside the parent project follows. Include the terrain and scene settings from your working physics config to use the same map. Keep account data, map files, rules and private configs local.
+
+```ini
+backend=sqlite
+database=../var/phase5.sqlite
+accounts=../../data/local/accounts.sqlite
+levels=../var/phase5-rules/levels.json
+equipment=../var/phase5-rules/equipment.json
+```
+
+Copy the converted `levels.json` and `equipment.json` into the configured rules directory. Adjacent `gear.json` supplies fallback gear scores. Adjacent `crafting.json` supplies material stack limits. Generate optional flat equipment bonuses using `python -B tools/attribute_perks.py var/phase5-rules/attribute-perks.json` from this checkout inside the parent project. This uses the parent's local datasheets. No recordings are needed.
+
+For a fresh migration, select a new database and run the following once with a trusted closed backup. The importer verifies each active owner's key against the configured account database. Missing owners, unresolved active equipment handles and malformed records stop the import. Archived characters are skipped.
+
+```powershell
+.\Start-EverwardCore.bat --config configs/phase5.local.conf --import-characters "$b\terrain-world.sqlite"
+.\Start-EverwardCore.bat --config configs/phase5.local.conf --status
+```
+
+Migrations 005 and 006 add profile and item tables to SQLite and MySQL. Older entities retain their existing meaning. No owner can claim a position-only entity by name or ID. Use a fresh database for character import. The simulation and each character edit share one revision-checked transaction. Saves reject dropped profiles, reassigned owners and duplicate item instances. A character's owner key, account ID and creation timestamp must still match the configured account store.
+
+### Using a launcher account
+
+In a nested Windows checkout with the existing Python account service, the optional helper prompts for the launcher account and password, signs in locally, pipes a short-lived session to a single native command, and logs that session out on exit. This uses the normal account service's login, rate limiting and token writes. The native server opens the account database read-only. The helper requires the local Phase 5 config above and a Release build. Stop any continuous **EverwardCore** writer before making edits. The separate Python game server can stay running.
+
+```powershell
+..\.venv-win\Scripts\python.exe -B tools/character.py characters
+..\.venv-win\Scripts\python.exe -B tools/character.py profile 1
+..\.venv-win\Scripts\python.exe -B tools/character.py inventory 1
+```
+
+Use the character IDs and item UUIDs returned by those commands. For an independent integration call `worldserver --config FILE --ACTION ...` and pipe a valid launcher session token as one line on standard input. Keep tokens out of arguments, logs and config files. Protect local config, databases, rule files and executable access on the host. The CLI is for a trusted operator and provides no network endpoint or game lease.
+
+| Helper action | Effect |
+| --- | --- |
+| `characters`, `profile ID`, `inventory ID` | Show the signed-in account's characters, progression and item instances |
+| `create NAME X Y Z` | Create a fresh character with a generated ID and UUID at a valid location |
+| `bag-move ID FROM TO COUNT UUID` | Move, split, merge or swap by bag index and expected source instance |
+| `equip ID BAG SLOT UUID`, `unequip ID SLOT UUID` | Check slot and level requirements and return replaced gear to a free bag slot |
+| `spend ID ATTRIBUTE COUNT` | Spend earned points. Indices 0–4 are constitution, focus, strength, dexterity and intelligence |
+| `respec ID` | Refund all allocated points and charge the level's reset price in copper |
+| `grant-item ID DEFINITION COUNT`, `grant-xp ID AMOUNT` | Rank 3 only, limited to the caller's own characters |
+| `body ID`, `walk ID VX VY TICKS`, `jump ID VX VY TICKS` | Inspect or simulate a character with terrain enabled |
+
+The native model retains XP, rested XP, copper, spent attributes, active equipment, unused owned items, stack counts, binding and lock flags, durability, score, five perk IDs and the appearance value. Displayed level and unspent points come from the XP rules. Missing item rules preserve existing items and block new equipment assignments for those definitions. Inactive gear-set mappings, storage sheds, combat effects, consumables and client UI are outside this phase.
+
+Run `ctest --test-dir build-win -C Release -R "accounts|inventory|levels|database|characters" --output-on-failure` for synthetic tests including two accounts, stale operations, permission failures, migration and process restarts.
 
 ## Phase 4 movement and streaming
 
@@ -106,7 +157,7 @@ To import, use a closed, standalone world backup without SQLite sidecars and a f
 .\EverwardCore\Start-EverwardCore.bat --config configs/import.local.conf --status
 ```
 
-The importer reads the tick, active character IDs, names and saved positions. Missing positions use the saved spawn. Archived characters are skipped. The importer rejects malformed positions and a populated or advanced destination. Imported entities carry no credentials, account links, inventory or combat state. Never point the new database at the original server's files.
+The position-only `--import-snapshot` reads the tick, active character IDs, names and saved positions. Missing positions use the saved spawn. Archived characters are skipped. The importer rejects malformed positions and a populated or advanced destination. Use `--import-characters` for account links, inventory and attributes. Never point the new writable database at the original server's files.
 
 ## Build from source
 
@@ -119,7 +170,7 @@ ctest --test-dir build-win -C Release --output-on-failure
 ```
 
 ```sh
-# Debian with cmake, g++, make, python3, libsqlite3-dev and libmariadb-dev
+# Debian with cmake, g++, make, python3, libsqlite3-dev, libssl-dev and libmariadb-dev
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DEVERWARD_MYSQL=ON
 cmake --build build -j 4
 ctest --test-dir build --output-on-failure
