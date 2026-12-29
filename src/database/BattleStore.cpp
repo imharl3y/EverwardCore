@@ -9,6 +9,11 @@ namespace everward::db {
 namespace {
 using I = std::int64_t;
 using U = std::uint32_t;
+constexpr auto catalog = "SELECT singleton,catalog_id,loot_id,next_bag FROM everward_population";
+constexpr auto participants = "SELECT entity_id FROM everward_participants";
+constexpr auto actors = "SELECT entity_id,home_x,home_y,home_z,yaw,intent,waypoint_index,due_tick FROM everward_actors";
+constexpr auto dormant = "SELECT entity_id,health,respawn_tick,attack_ready,waypoint_index FROM everward_dormant";
+constexpr auto drops = "SELECT bag_id,ordinal_id,owner_id,expires_tick,x,y,z,definition_id,quantity,gear_score FROM everward_loot";
 constexpr auto mastery = "SELECT entity_id,pool_id,rank_value,xp,slot0,slot1,slot2,purchased FROM everward_mastery";
 constexpr auto vitals = "SELECT entity_id,health,mana,attack_ready,respawn_tick,heal_tick,mana_tick,kills,deaths,"
                         "home_x,home_y,home_z FROM everward_vitals";
@@ -56,14 +61,122 @@ std::string encode(std::vector<U> const& ids) {
 }
 
 bool weapon(int slot) { return slot == 24 || slot == 25; }
+
+void readPopulation(Driver& db, PopulationState& p) {
+    for (auto& r : db.query(catalog)) {
+        require(integer(r[0]) == 1 && p.catalog.empty());
+        p.catalog = text(r[1]);
+        p.loot = text(r[2]);
+        p.nextBag = integer(r[3]);
+        require(!p.catalog.empty());
+    }
+    for (auto& r : db.query(participants)) require(p.participants.insert(integer(r[0])).second);
+    for (auto& r : db.query(actors)) {
+        Brain b{{real(r[1]),real(r[2]),real(r[3])},real(r[4]),static_cast<Intent>(integer<int>(r[5])),
+                 integer(r[6]),integer(r[7])};
+        require(p.active.emplace(integer(r[0]),b).second);
+    }
+    for (auto& r : db.query(dormant)) {
+        Dormant d{integer<int>(r[1]),integer(r[2]),integer(r[3]),integer(r[4])};
+        require(p.asleep.emplace(integer(r[0]),d).second);
+    }
+    for (auto& r : db.query(std::string(drops)+" ORDER BY bag_id,ordinal_id")) {
+        auto& bag = p.bags[integer(r[0])];
+        require(integer<std::size_t>(r[1]) == bag.items.size());
+        Vec3 pos{real(r[4]),real(r[5]),real(r[6])};
+        if (bag.items.empty()) bag = {integer(r[2]),integer(r[3]),pos,{}};
+        require(bag.owner == integer(r[2]) && bag.expires == integer(r[3]) && bag.position == pos);
+        bag.items.push_back({integer<int>(r[7]),integer<int>(r[8]),integer<int>(r[9])});
+    }
+}
+
+void checkPopulation(Battle const& battle, PopulationState const& previous, std::set<I> const& ids) {
+    auto const& p = battle.population;
+    if (!previous.catalog.empty())
+        require(p.catalog == previous.catalog && p.loot == previous.loot && p.nextBag >= previous.nextBag);
+    if (p.catalog.empty()) {
+        require(p == PopulationState{});
+        return;
+    }
+    require(validUuid(p.catalog) && validUuid(p.loot) && p.nextBag > 0 && p.active.size() <= 16);
+    for (auto id : p.participants) require(battle.players.contains(id));
+    for (auto id : ids) require(id < spawnBase || p.active.contains(id));
+    for (auto& [id,b] : p.active) {
+        require(id > spawnBase && ids.contains(id) && !battle.players.contains(id) &&
+                std::isfinite(b.yaw) && std::isfinite(b.home.z) && b.waypoint >= 0 && b.due >= 0 &&
+                b.mode >= Intent::idle && b.mode <= Intent::civilian);
+        (void)World::regionAt(b.home.x,b.home.y);
+        auto e = battle.enemies.find(id);
+        require((e == battle.enemies.end()) == (b.mode == Intent::civilian));
+        if (e != battle.enemies.end()) {
+            require((b.mode == Intent::dead) == (e->second.health == 0));
+            if (e->second.target) require(p.participants.contains(e->second.target));
+        }
+    }
+    for (auto& [id,d] : p.asleep)
+        require(id > spawnBase && !ids.contains(id) && d.health >= 0 && d.ready >= 0 && d.respawn >= 0 &&
+                d.waypoint >= 0 && (d.health == 0) == (d.respawn != 0));
+    for (auto& [id,b] : p.bags) {
+        require(id > 0 && id < p.nextBag && battle.players.contains(b.owner) && b.expires > 0 &&
+                std::isfinite(b.position.z) && !b.items.empty());
+        (void)World::regionAt(b.position.x,b.position.y);
+        for (auto& item : b.items) require(item.definition > 0 && item.count > 0 && item.score >= 0);
+        if (id < previous.nextBag) require(previous.bags.contains(id) && previous.bags.at(id) == b);
+    }
+}
+
+void writePopulation(Driver& db, PopulationState const& old, PopulationState const& p) {
+    if (old.catalog != p.catalog || old.nextBag != p.nextBag) {
+        db.exec("DELETE FROM everward_population");
+        db.prepare("INSERT INTO everward_population (singleton,catalog_id,loot_id,next_bag) VALUES (1,?,?,?)")
+            ->execute({p.catalog,p.loot,p.nextBag});
+    }
+    if (old.participants != p.participants) {
+        db.exec("DELETE FROM everward_participants");
+        auto join = db.prepare("INSERT INTO everward_participants (entity_id) VALUES (?)");
+        for (auto id : p.participants) join->execute({id});
+    }
+    if (old.active != p.active) {
+        db.exec("DELETE FROM everward_actors");
+        auto insert = db.prepare("INSERT INTO everward_actors (entity_id,home_x,home_y,home_z,yaw,intent,waypoint_index,"
+                                 "due_tick) VALUES (?,?,?,?,?,?,?,?)");
+        for (auto& [id,b] : p.active)
+            insert->execute({id,b.home.x,b.home.y,b.home.z,b.yaw,static_cast<I>(b.mode),b.waypoint,b.due});
+    }
+    if (old.asleep != p.asleep) {
+        auto erase = db.prepare("DELETE FROM everward_dormant WHERE entity_id=?");
+        auto insert = db.prepare("INSERT INTO everward_dormant (entity_id,health,respawn_tick,attack_ready,waypoint_index)"
+                                 " VALUES (?,?,?,?,?)");
+        for (auto& [id,d] : old.asleep)
+            if (!p.asleep.contains(id) || p.asleep.at(id) != d) erase->execute({id});
+        for (auto& [id,d] : p.asleep)
+            if (!old.asleep.contains(id) || old.asleep.at(id) != d)
+                insert->execute({id,I{d.health},d.respawn,d.ready,d.waypoint});
+    }
+    if (old.bags != p.bags) {
+        auto erase = db.prepare("DELETE FROM everward_loot WHERE bag_id=?");
+        for (auto& [id,b] : old.bags) if (!p.bags.contains(id)) erase->execute({id});
+        auto insert = db.prepare("INSERT INTO everward_loot (bag_id,ordinal_id,owner_id,expires_tick,x,y,z,definition_id,"
+                                 "quantity,gear_score) VALUES (?,?,?,?,?,?,?,?,?,?)");
+        for (auto& [id,b] : p.bags) {
+            if (old.bags.contains(id)) continue;
+            I n = 0;
+            for (auto& item : b.items)
+                insert->execute({id,n++,b.owner,b.expires,b.position.x,b.position.y,b.position.z,
+                                 I{item.definition},I{item.count},I{item.score}});
+        }
+    }
+}
 } // namespace
 
 void verifyBattleSchema(Driver& db) {
-    for (auto sql : {mastery,vitals,enemies,timers,impacts}) db.query(std::string(sql)+" WHERE 1=0");
+    for (auto sql : {mastery,vitals,enemies,timers,impacts,catalog,participants,actors,dormant,drops})
+        db.query(std::string(sql)+" WHERE 1=0");
 }
 
 void readBattle(Driver& db, Checkpoint& save) {
     auto& state = save.battle;
+    readPopulation(db,state.population);
     for (auto const& r : db.query(mastery)) {
         auto& pools = save.profiles.at(integer(r[0])).mastery;
         MasteryState m{integer<int>(r[2]), integer(r[3]), decode(text(r[7])),
@@ -111,6 +224,7 @@ void checkBattle(Checkpoint const& save, Battle const& previous) {
     }
     std::set<I> ids;
     for (auto const& e : save.entities) ids.insert(e.id);
+    checkPopulation(state,previous.population,ids);
     for (auto const& [id,e] : state.enemies)
         require(ids.contains(id) && !save.profiles.contains(id) && !e.base.empty() && e.base.size() <= 255 &&
                 e.level > 0 && e.health >= 0 && e.attackReady >= 0 && e.respawn >= 0 && weapon(e.slot) &&
@@ -133,6 +247,7 @@ void writeBattle(Driver& db, Profiles const& old, Battle const& previous, Checkp
     }
     auto const& state = save.battle;
     if (previous == state) return;
+    writePopulation(db,previous.population,state.population);
     // The caller holds the same revision lock and transaction as the world,
     // inventory and XP writes. No strike may be credited twice after a restart.
     db.exec("DELETE FROM everward_impacts");

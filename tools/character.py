@@ -1,7 +1,7 @@
 """Sign in through the local Python account service for one native CLI request.
 
 Run python -B tools/character.py to list your characters. The helper prefers
-configs/phase6.local.conf and falls back to configs/phase5.local.conf for
+configs/phase7.local.conf and falls back to Phase 6 or Phase 5 configs for
 earlier actions. It prompts for credentials in your terminal and passes the
 one-request session token to worldserver on standard input.
 
@@ -30,7 +30,8 @@ COMBAT = {
     "attack": "ID TARGET SLOT KIND", "cast": "ID TARGET SLOT INDEX", "respawn": "ID",
     "spawn-enemy": "ID BASE LV X Y Z", "enemy": "ID",
 }
-COMMANDS = CHARACTER | COMBAT
+POPULATION = {"enter": "ID", "leave": "ID", "population": "ID", "loot": "ID", "pickup": "ID BAG"}
+COMMANDS = CHARACTER | COMBAT | POPULATION
 
 
 def request(service, executable, config, action, arguments, name, password):
@@ -52,7 +53,9 @@ def main():
     if len(args.arguments) != len(COMMANDS[args.action].split()):
         parser.error(f"Expected {args.action} {COMMANDS[args.action]}".rstrip())
     executable = CORE / ("build-win/Release/worldserver.exe" if sys.platform == "win32" else "build/worldserver")
-    config = CORE / "configs/phase6.local.conf"
+    config = CORE / "configs/phase7.local.conf"
+    if not config.exists() and args.action not in POPULATION:
+        config = CORE / "configs/phase6.local.conf"
     if not config.exists() and args.action in CHARACTER:
         config = CORE / "configs/phase5.local.conf"
     service_file = CORE.parent / "server/accounts.py"

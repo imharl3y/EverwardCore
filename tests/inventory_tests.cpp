@@ -151,6 +151,19 @@ int main() {
         Fixture fixture;
         imported();
         changes(EquipmentRules(fixture.file));
+        auto loot = fixture.root / "loot.json";
+        std::ofstream(loot) << R"({"version":1,"items":[{"index":16,"stack":5},{"index":15,"stack":4}]})";
+        EquipmentRules rules(fixture.file);
+        Inventory inv;
+        rules.grant(inv,16,6);
+        auto id = inv.bag.at(0).instance;
+        check(inv.bag.at(0).count == 5 && inv.bag.at(1).count == 1, "Loot-only stack limits");
+        reject([&] { rules.equip(inv,0,24,id); });
+        rules.move(inv,0,1,4,id);
+        check(inv.bag.at(1).count == 5, "Loot-only merge");
+        std::ofstream(loot) << R"({"version":1,"items":[{"index":15,"stack":5}]})";
+        reject([&] { EquipmentRules bad(fixture.file); });
+        fs::remove(loot);
         std::ofstream(fixture.file) << R"({"format":1,"items":{"2":{"slots":[50],"stack":1,
             "durability":15,"binds":false,"artifact":false}}})";
         reject([&] { EquipmentRules bad(fixture.file); });

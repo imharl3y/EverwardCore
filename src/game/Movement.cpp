@@ -101,6 +101,7 @@ Kinematics PhysicalMap::advance(Kinematics state) const {
             blocked = true;
         }
 
+        bool vertical = v.x == 0 && v.y == 0;
         auto contact = trace(p, delta);
         auto q = contact.position;
         project(v, contact.normals);
@@ -125,6 +126,9 @@ Kinematics PhysicalMap::advance(Kinematics state) const {
         }
         if (support && q.z > floor + epsilon)
             support = trace(q, {0, 0, -epsilon}).grounded;
+        // A vertical landing on walkable sloped geometry must not turn
+        // gravity into persistent sideways input on subsequent ticks.
+        if (vertical && support) v = {};
         p = q;
         grounded = support;
     }

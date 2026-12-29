@@ -144,6 +144,7 @@ struct Perk {
 } // namespace
 
 struct Damage::Rules {
+    std::string population;
     int base{}, ticks{}, enemyTicks{}, respawn{}, delay{};
     double reach{}, enemyReach{}, regen{};
     std::map<int, Vitals> levels;
@@ -167,6 +168,7 @@ struct Damage::Rules {
     }
 
     void combat(Json const& json) {
+        json.rows("SELECT json_extract(?1,'$.population_id')", [&](Row r) { population = r.text(0); });
         double fallback{};
         json.rows(R"(SELECT json_extract(?1,'$.max_health'),json_extract(?1,'$.reach'),
              json_extract(?1,'$.enemy_reach'),json_extract(?1,'$.regen_per_second'),
@@ -383,6 +385,7 @@ struct Damage::Rules {
 
 Damage::Damage(std::filesystem::path const& directory) : rules_(std::make_shared<Rules>(directory)) {}
 int Damage::baseHealth() const { return rules_->base; }
+std::string const& Damage::populationId() const { return rules_->population; }
 double Damage::reach() const { return rules_->reach; }
 int Damage::cooldown() const { return rules_->ticks; }
 double Damage::enemyReach() const { return rules_->enemyReach; }

@@ -52,7 +52,7 @@ void roundTrip(Connection const& where, fs::path const& sqlRoot) {
     {
         Database db(where, sqlRoot);
         reject([&] { db.save({}); }, "Unmigrated writer succeeded");
-        require(db.migrate() == 11, "Expected a fresh database");
+        require(db.migrate() == 16, "Expected a fresh database");
         require(db.migrate() == 0, "Migrations repeated");
         require(db.load() == Checkpoint{}, "Incorrect initial state");
         db.save({3, {b, a}});
@@ -148,6 +148,34 @@ void roundTrip(Connection const& where, fs::path const& sqlRoot) {
     fight.players.at(a.id).cooldowns.clear();
     db.save(bound);
     require(stale.load("terrain/scene") == bound, "Resolved strike returned");
+
+    auto& p = fight.population;
+    p.catalog = newUuid();
+    p.loot = newUuid();
+    p.nextBag = 4;
+    p.participants.insert(a.id);
+    constexpr auto resident = spawnBase + 42;
+    bound.entities.push_back({resident,"Dummy",2.5,1,9});
+    fight.enemies[resident] = {"Dummy",2,35,a.id,75,0,24};
+    p.active[resident] = {{1.25,-1,9},.25,Intent::attack,3,49};
+    p.asleep[resident+1] = {0,250,0,12};
+    p.bags[3] = {a.id,800,{2.5,1,9},{{22,1,510},{33,2,0}}};
+    db.save(bound);
+    require(stale.load("terrain/scene") == bound, "Population checkpoint failed");
+    changed = bound;
+    changed.battle.population.bags.at(3).items[0].count++;
+    reject([&]{ db.save(changed); }, "Replaced an already rolled item");
+    changed = bound;
+    changed.battle.population.catalog = newUuid();
+    reject([&]{ db.save(changed); }, "Accepted changed placement catalog");
+    changed = bound;
+    changed.battle.population.participants.clear();
+    reject([&]{ db.save(changed); }, "Attacking a player outside the simulation");
+    p.bags.clear();
+    p.asleep.clear();
+    db.save(bound);
+    reject([&]{ stale.save(bound); }, "Stale writer restored a collected drop");
+    require(stale.load("terrain/scene") == bound, "Loot or dormant spawn reappeared");
 }
 
 void sqliteChecks(fs::path const& root) {

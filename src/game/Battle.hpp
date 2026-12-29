@@ -1,6 +1,8 @@
 #pragma once
 
 #include "game/Geometry.hpp"
+#include "game/Loot.hpp"
+#include <set>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -35,10 +37,46 @@ struct Impact {
     bool operator==(Impact const&) const = default;
 };
 
+// Spawn IDs occupy a separate range from characters and operator test targets.
+inline constexpr CombatId spawnBase = 1'000'000'000'000;
+enum class Intent { idle, patrol, wander, chase, flee, returning, attack, dead, alert, civilian };
+
+struct Brain {
+    Vec3 home;
+    double yaw{};
+    Intent mode{};
+    CombatId waypoint{}, due{};
+    bool operator==(Brain const&) const = default;
+};
+
+struct Dormant {
+    int health{};
+    CombatId respawn{}, ready{}, waypoint{};
+    bool operator==(Dormant const&) const = default;
+};
+
+struct Bag {
+    CombatId owner{}, expires{};
+    Vec3 position;
+    std::vector<Drop> items;
+    bool operator==(Bag const&) const = default;
+};
+
+struct PopulationState {
+    std::string catalog, loot;
+    CombatId nextBag{1};
+    std::set<CombatId> participants;
+    std::map<CombatId,Brain> active;
+    std::map<CombatId,Dormant> asleep;
+    std::map<CombatId,Bag> bags;
+    bool operator==(PopulationState const&) const = default;
+};
+
 struct Battle {
     std::map<CombatId, Vitals> players;
     std::map<CombatId, Enemy> enemies;
     std::vector<Impact> pending;
+    PopulationState population{};
     bool operator==(Battle const&) const = default;
 };
 

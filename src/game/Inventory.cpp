@@ -250,8 +250,29 @@ EquipmentRules::EquipmentRules(std::filesystem::path const& file) {
     });
     require(!rules_.empty(), "Empty equipment catalog");
 
-    // The existing item service also reads crafting material stack limits.
-    // Those extra definitions have no wearable slots.
+    // Loot-only and crafting definitions supply stack limits, never equip permissions.
+    auto addStack = [&](int id, int stack) {
+        auto& rule = rules_[id];
+        require(!rule.stack || rule.stack == stack, "Conflicting stack limits");
+        rule.stack = stack;
+    };
+    auto loot = file.parent_path() / "loot.json";
+    if (std::filesystem::exists(loot)) {
+        auto drops = readFile(loot);
+        parser.document(drops);
+        std::set<int> seen;
+        parser.rows(drops, R"sql(
+            SELECT json_extract(value,'$.index'),json_extract(value,'$.stack'),
+                   type='object' AND json_type(value,'$.index')='integer' AND json_type(value,'$.stack')='integer'
+                   AND json_type(?1,'$.items')='array' FROM json_each(?1,'$.items')
+        )sql", [&](Row r) {
+            require(r.integer(2) == 1);
+            auto id = r.integer(0, 1, maxDefinition);
+            require(seen.insert(id).second, "Duplicate loot definition");
+            addStack(id, r.integer(1, 1, maxCount));
+        });
+        require(!seen.empty(), "Empty loot item catalog");
+    }
     auto crafting = file.parent_path() / "crafting.json";
     if (!std::filesystem::exists(crafting)) return;
     auto materials = readFile(crafting);
@@ -264,10 +285,7 @@ EquipmentRules::EquipmentRules(std::filesystem::path const& file) {
         require(r.integer(2) == 1);
         auto id = r.key(0, 1, maxDefinition);
         require(seen.insert(id).second, "Duplicate crafting definition");
-        auto stack = r.integer(1, 1, maxCount);
-        auto& rule = rules_[id];
-        require(!rule.stack || rule.stack == stack, "Conflicting stack limits");
-        rule.stack = stack;
+        addStack(id, r.integer(1, 1, maxCount));
     });
 }
 

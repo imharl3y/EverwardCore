@@ -1,4 +1,4 @@
-# EverwardCore 0.4
+# EverwardCore 0.5
 
 EverwardCore is a standalone C++23 simulation. The C++ process listens on no network ports and needs no game client, packet captures or recordings. The existing launcher still uses the Python server. The two worlds have separate databases and progress never syncs between them.
 
@@ -41,10 +41,71 @@ The scout travels two metres in 30 ticks and crosses a region boundary. Both que
 | 4 | Ground movement, gravity, jumping, swept collision, streamed terrain and static geometry, per-observer visibility | src/game, tests/physics.py |
 | 5 | Account-owned characters, persistent inventory, equipment and attributes | src/worldserver/Characters.cpp, src/game, src/database/Profiles.cpp |
 | 6 | PvE combat, direct abilities, mastery, health, death and respawn | src/game/Combat.cpp, src/database/BattleStore.cpp, tests/combat.py |
+| 7 | Population streaming, navigation, enemy decisions, respawns and personal loot | src/game/Encounters.cpp, src/game/Decisions.cpp, tests/encounters.py |
 
 The design follows TrinityCore's separation of common utilities, persistence, game logic and a thin worldserver executable. The schema and implementation are independent. The build, default linear world and automated tests need no external game assets.
 
 The scheduler runs at 30 Hz with up to five catch-up steps per update. It reports dropped steps and saves every five seconds and on orderly shutdown. Each save replaces the full population in a transaction. Regions are 256 m squares in XY. Radius queries use XYZ. The catch-up limit, region size and save interval are implementation choices. Position, identity and world tick persist. Velocity resets at process exit. The local account service handles login. The C++ server validates sessions for its CLI. There is no game client transport in this build.
+
+## Phase 7 population
+
+Run `ctest --test-dir build-win -C Release -R "population|navigation|loot|encounters" --output-on-failure` for a complete synthetic encounter. This covers detection, pursuit, evading an incoming blow, defeating an enemy, claiming a personal bag, unloading the area, returning and respawning. The test client is the native CLI.
+
+### Prepare local data
+
+In the nested checkout, use a fresh directory and independent database. Start with the Phase 6 rules described below. These commands read the existing converted files and local datasheets. Keep game data and account files outside Git.
+
+```powershell
+$py = '..\.venv-win\Scripts\python.exe'
+$rules = 'var/phase7-rules'
+New-Item -ItemType Directory $rules
+Copy-Item var/phase6-rules/*.json,var/phase6-rules/mastery.sqlite,var/phase6-rules/ability-rules.sqlite -Destination $rules
+Copy-Item ../data/local/geometry/loot.json -Destination $rules
+& $py -B tools/population_rules.py "$rules/population.sqlite"
+```
+
+Save the following settings in `configs/phase7.local.conf` and include your Phase 4 terrain and scene settings for physical navigation. Without a map, movement uses straight lines. Set `$b` to your closed backup directory and run the import once before advancing this new world. For an empty test world you can create a character instead.
+
+```ini
+backend=sqlite
+database=../var/phase7.sqlite
+accounts=../../data/local/accounts.sqlite
+levels=../var/phase7-rules/levels.json
+equipment=../var/phase7-rules/equipment.json
+combat=../var/phase7-rules
+population=on
+```
+
+```powershell
+$cfg = 'configs/phase7.local.conf'
+.\Start-EverwardCore.bat --config $cfg --import-characters "$b\terrain-world.sqlite"
+.\Start-EverwardCore.bat --config $cfg --status
+& $py -B tools/character.py characters
+```
+
+### Play through the native console
+
+Select your character ID. **Participation persists until you leave.** An entered character remains a possible target whenever the operator advances the clock, including after a restart. An imported character starts outside the population simulation. The helper prompts for sign-in on each request. Use one writer at a time.
+
+```powershell
+$actor = 1
+& $py -B tools/character.py enter $actor
+& $py -B tools/character.py population $actor
+.\Start-EverwardCore.bat --config $cfg --ticks 30
+& $py -B tools/character.py combat $actor
+& $py -B tools/character.py loot $actor
+& $py -B tools/character.py leave $actor
+```
+
+While entered, use the IDs from the population list with `attack` or `cast`. Movement, manual ticks and the real-time clock advance the same AI. After a kill, inspect `loot ID` and use `pickup ID BAG` within three metres and clear sight. A kill can yield no items. Collection checks ownership and capacity for the entire bag before committing the inventory changes and removing the bag. Operator-created Phase 6 training targets stay stationary and yield no bags.
+
+### Behavior and limits
+
+- The local export used for testing contained 33,690 creature placements, 726 standing civilians, 10,933 patrol routes and 26,995 attack contact times. A placement still needs valid support on the selected map. Civilians have no shop or quest interactions.
+- A shared budget admits 16 actors within 192 horizontal metres of participants, giving each player a turn. Active pursuits and pending strikes retain priority. IDs above one trillion represent authored actors. Migrations 012–016 persist catalog bindings, participation, active decisions, dormant health and respawns, and rolled items. Temporary paths are recalculated after loading.
+- Hostiles require a sight profile to acquire players. Decisions use facing, level adjustments, static cover and home ranges. Neutral creatures can retaliate, and prey flee. Contact checks range and cover again after windup. This version models melee attacks. Specialized ranged attacks, group tactics and boss scripts remain outside its scope.
+- The controller checks each stride against the movement system. It budgets two local path searches per tick and retries blocked paths. A bounded search can fail even if a longer route exists. Patrol points cycle in authored order.
+- Local defaults include a 36 m leash, 1.5 and 3.5 m/s walking and running speeds, the Phase 6 enemy cooldown for missing windups, and 60 seconds for unspecified respawns. Personal bags expire after 180 simulation seconds. These are server policies. No recordings are used.
 
 ## Phase 6 combat
 
@@ -80,10 +141,10 @@ Use `--import-characters` once with a closed backup and an empty database to res
 
 ### Run a fight
 
-Use `tools/character.py --help` for command syntax. The helper selects Phase 6 when its config exists. Use the character ID returned by `characters`. For example, with character 1 using a melee weapon in slot 24, select a valid creature key, level and clear coordinates within reach. The commands below assume those PowerShell variables are set and enemy ID 101 is unused.
+Use `tools/character.py --help` for command syntax. The helper selects Phase 7 first, then Phase 6. Use the same config for manual ticks. For example, with character 1 using a melee weapon in slot 24, select a valid creature key, level and clear coordinates within reach. The commands below assume those PowerShell variables are set and enemy ID 101 is unused.
 
 ```powershell
-$cfg = 'configs/phase6.local.conf'
+$cfg = if (Test-Path configs/phase7.local.conf) { 'configs/phase7.local.conf' } else { 'configs/phase6.local.conf' }
 & $py -B tools/character.py combat 1
 & $py -B tools/character.py mastery 1 24
 & $py -B tools/character.py spawn-enemy 101 $creature $level $x $y $z
@@ -102,7 +163,7 @@ $cfg = 'configs/phase6.local.conf'
 
 The clock advances through movement, `--ticks`, `--run-for` or `--run`. Combat and movement share each 30 Hz step. Stop the continuous writer before issuing another command. Migrations 007–011 store mastery, vitals, enemies, cooldowns and pending strikes in the same transaction as equipment, XP and world position. Damage rolls and weapon credit are fixed at cast. Delayed strikes check range and static cover at impact. Death cancels pending attacks. Reviving restores health and mana while ability cooldowns continue.
 
-The local export tested with this version produced 69 direct attacks across 16 weapon sets. Its 226 plans include upgrade combinations that currently share the same direct strikes. The 611 mastery nodes describe purchase rules. Many passive and status effects still need execution logic. The simulation handles one selected enemy per command and stationary retaliation. It omits basic ranged fire, sustained areas, healing spells, status effects, chasing, loot and client animation playback. Coverage and timing depend on local data. These tests establish native server behavior only.
+The local export tested with this version produced 69 direct attacks across 16 weapon sets. Its 226 plans include upgrade combinations that currently share the same direct strikes. The 611 mastery nodes describe purchase rules. Many passive and status effects still need execution logic. The simulation handles one selected enemy per command. It omits basic ranged fire, sustained areas, healing spells, status effects and client animation playback. Coverage and timing depend on local data. These tests establish native server behavior only.
 
 ## Phase 5 characters
 
@@ -129,7 +190,7 @@ Migrations 005 and 006 add profile and item tables to SQLite and MySQL. Older en
 
 ### Using a launcher account
 
-In a nested Windows checkout with the existing Python account service, the optional helper prompts for the launcher account and password, signs in locally, pipes a short-lived session to a single native command, and logs that session out on exit. This uses the normal account service's login, rate limiting and token writes. The native server opens the account database read-only. The helper requires a Release build and prefers the Phase 6 config, falling back to Phase 5 for earlier commands. Stop any continuous **EverwardCore** writer before making edits. The separate Python game server can stay running.
+In a nested Windows checkout with the existing Python account service, the optional helper prompts for the launcher account and password, signs in locally, pipes a short-lived session to a single native command, and logs that session out on exit. This uses the normal account service's login, rate limiting and token writes. The native server opens the account database read-only. The helper requires a Release build and prefers the Phase 7 config, falling back to Phase 6 and then Phase 5 for earlier commands. Stop any continuous **EverwardCore** writer before making edits. The separate Python game server can stay running.
 
 ```powershell
 ..\.venv-win\Scripts\python.exe -B tools/character.py characters

@@ -12,6 +12,7 @@ struct Config {
     std::filesystem::path terrain, scene; // optional local read-only inputs
     std::filesystem::path accounts, levels, equipment;
     std::filesystem::path combat{};
+    bool population{};
 
     [[nodiscard]] static Config load(std::filesystem::path const& file);
 };

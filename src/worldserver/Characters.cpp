@@ -177,10 +177,12 @@ bool Characters::execute(World& world, std::string_view action, std::span<char* 
     if (action == "--create") {
         available(args[0], world);
         auto all = world.snapshot();
+        if (config_.population) std::erase_if(all,[](auto& e){ return e.id >= spawnBase; });
         if (!all.empty() && all.back().id == std::numeric_limits<Id>::max())
             throw std::overflow_error("No character IDs available");
         Character c;
         c.id = all.empty() ? 1 : all.back().id + 1;
+        if (config_.population && c.id >= spawnBase) throw std::overflow_error("Character IDs exhausted");
         c.owner = owner_;
         c.accountRef = binding_;
         c.uuid = newUuid();

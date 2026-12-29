@@ -16,6 +16,7 @@ class Damage {
 public:
     explicit Damage(std::filesystem::path const& directory);
     [[nodiscard]] int baseHealth() const;
+    [[nodiscard]] std::string const& populationId() const;
     [[nodiscard]] int maxHealth(Character const&, Levels const&) const;
     [[nodiscard]] int enemyHealth(std::string const& base, int level) const;
     [[nodiscard]] EnemyStats enemy(std::string const& base, int level, Character const&, Levels const&, int slot) const;

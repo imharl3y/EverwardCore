@@ -28,6 +28,13 @@ def fixtures(root):
         db.execute("INSERT INTO parts VALUES (1,1,?,?)",
                    (struct.pack("<6d", 0,0, 4,4, 4,4),
                     struct.pack("<18d", 0,0,0, 0,8,0, 0,8,8, 0,0,0, 0,8,8, 0,0,8)))
+        # A shallow ramp off the route used by the wall and jump tests.
+        db.execute("INSERT INTO bounds VALUES (2,249,253,4,8,3,4)")
+        db.execute("INSERT INTO instances VALUES (2,2,?)",
+                   (struct.pack("<12d", 1,0,0, 0,1,0, 0,0,1, 249,4,3),))
+        db.execute("INSERT INTO parts VALUES (2,2,?,?)",
+                   (struct.pack("<6d", 2,2, 2,2, .5,.5),
+                    struct.pack("<18d", 0,0,0, 4,0,1, 4,4,1, 0,0,0, 4,4,1, 0,4,0)))
         db.commit()
 
 
@@ -86,6 +93,10 @@ def test(exe, sql, root):
     events = run("--run-for", 1)
     assert events[-1]["event"] == "world.saved"
     assert fields(run("--body", 1), "world.body")["grounded"] == "true"
+    run("--move", 1, 251, 6, 4.5)
+    landing = fields(run("--velocity", 1, 0, 0, 0, 120), "world.body")
+    assert landing["grounded"] == "true" and float(landing["vx"]) == 0
+    assert abs(float(landing["x"]) - 251) < .05
     assert original == [p.read_bytes() for p in assets]
     print("Movement, collisions, streaming, map identity and reload passed")
 

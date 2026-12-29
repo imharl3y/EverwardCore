@@ -8,6 +8,7 @@
 
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <iomanip>
@@ -28,7 +29,7 @@ namespace fs = std::filesystem;
 volatile std::sig_atomic_t stopping = 0;
 void stop(int) { stopping = 1; }
 
-constexpr auto help = R"(EverwardCore worldserver 0.4
+constexpr auto help = R"(EverwardCore worldserver 0.5
 worldserver [--config FILE] [--sql DIR] [--watch ID RADIUS] ACTION
   --migrate                        apply schema migrations
   --status                         read the saved tick and population
@@ -58,6 +59,12 @@ Combat actions require combat rules and a session token. Weapon slots are 24 and
   --attack ID TARGET SLOT KIND      light, heavy or charged melee attack
   --cast ID TARGET SLOT INDEX       use a bound direct attack
   --respawn ID                     return a dead character to its spawn
+Population actions require population=on and ownership of the character.
+  --enter ID                       stream spawns and join the simulation until leave
+  --leave ID                       leave the simulation and release nearby spawns
+  --population ID                  show nearby active actors and their behavior
+  --loot ID                        list personal drops, contents and expiry ticks
+  --pickup ID BAG                  collect a nearby personal bag
 Simulation actions require ownership for protected character IDs.
   --spawn ID NAME X Y Z            add an entity and checkpoint
   --move ID X Y Z                  teleport to a valid placement and checkpoint
@@ -202,6 +209,8 @@ void report(Logger& logger, std::vector<Entity> const& matches) {
 }
 
 int combatArity(std::string_view action) {
+    if (action == "--enter" || action == "--leave" || action == "--population" || action == "--loot") return 1;
+    if (action == "--pickup") return 2;
     if (action == "--spawn-enemy") return 6;
     if (action == "--enemy" || action == "--combat" || action == "--respawn") return 1;
     if (action == "--mastery") return 2;
@@ -210,7 +219,7 @@ int combatArity(std::string_view action) {
     return -1;
 }
 
-bool fight(Combat& combat, Characters& auth, Checkpoint& state, std::string_view action, char** args) {
+bool fight(Combat& combat, Characters& auth, Checkpoint& state, World const& world, std::string_view action, char** args) {
     using Id = CombatId;
     auto id = number<Id>(args[0]);
     Logger output({});
@@ -230,6 +239,53 @@ bool fight(Combat& combat, Characters& auth, Checkpoint& state, std::string_view
         return false;
     }
     auth.requirePlayer(id);
+    if (action == "--enter" || action == "--leave" || action == "--pickup") {
+        auto& sim = combat.encounters();
+        if (action == "--enter") sim.enter(id);
+        else if (action == "--leave") sim.leave(id);
+        else sim.pickup(id,number<Id>(args[1]));
+        return true;
+    }
+    if (action == "--population" || action == "--loot") {
+        combat.encounters().requireParticipant(id);
+        auto& p = state.battle.population;
+        auto& player = world.entity(id);
+        auto distance = [&](Vec3 v){ return std::hypot(player.x-v.x,player.y-v.y,player.z-v.z); };
+        if (action == "--population") {
+            std::size_t count{};
+            for (auto& [key,b] : p.active) {
+                auto& e = world.entity(key);
+                auto d = distance({e.x,e.y,e.z});
+                if (d > 192) continue;
+                std::ostringstream row;
+                row << "id=" << key << " name=" << std::quoted(e.name) << " mode=" << Encounters::modeName(b.mode)
+                    << " x=" << e.x << " y=" << e.y << " z=" << e.z << " distance=" << d;
+                if (b.mode != Intent::civilian) {
+                    auto& enemy = state.battle.enemies.at(key);
+                    row << " level=" << enemy.level << " health=" << enemy.health << " targeting_me=" << (enemy.target == id)
+                        << " due=" << b.due << " respawn=" << enemy.respawn;
+                }
+                output.info("population.actor",row.str());
+                ++count;
+            }
+            output.info("population.count","count="+std::to_string(count));
+        } else {
+            std::size_t count{};
+            for (auto& [key,bag] : p.bags) {
+                if (bag.owner != id) continue;
+                for (auto& drop : bag.items) {
+                    std::ostringstream row;
+                    row << "bag=" << key << " definition=" << drop.definition << " count=" << drop.count
+                        << " score=" << drop.score << " expires=" << bag.expires << " distance=" << distance(bag.position)
+                        << " x=" << bag.position.x << " y=" << bag.position.y << " z=" << bag.position.z;
+                    output.info("loot.item",row.str());
+                }
+                ++count;
+            }
+            output.info("loot.count","bags="+std::to_string(count));
+        }
+        return false;
+    }
     if (action == "--combat") {
         auto& v = state.battle.players.at(id);
         s << " health=" << v.health << " maximum=" << combat.maximum(id) << " mana=" << v.mana
@@ -338,7 +394,7 @@ int execute(int argc, char** argv) {
         combat = std::make_unique<Combat>(world,state.profiles,state.battle,cfg.combat,
             [&](auto const& event,auto const& message) {
                 logger.info(event,"tick="+std::to_string(world.tick())+" "+message);
-            });
+            },cfg.population);
         monitor.combat = combat.get();
     } else if (combatAction || state.battle != Battle{}) {
         throw std::invalid_argument("Set combat to the combat rules directory");
@@ -360,6 +416,12 @@ int execute(int argc, char** argv) {
     }
     if (action == "--status") {
         streamStats(world, logger);
+        if (cfg.population) {
+            auto& p = state.battle.population;
+            logger.info("population.status","participants="+std::to_string(p.participants.size())+
+                        " active="+std::to_string(p.active.size())+" dormant="+std::to_string(p.asleep.size())+
+                        " bags="+std::to_string(p.bags.size()));
+        }
         if (combat) logger.info("combat.status","abilities="+std::to_string(combat->abilityCount())+
                                 " enemies="+std::to_string(state.battle.enemies.size()));
         logger.info("world.status", status(world) + " characters=" + std::to_string(state.profiles.size()));
@@ -379,7 +441,7 @@ int execute(int argc, char** argv) {
         return 0;
     }
     if (combatAction) {
-        if (!fight(*combat,characters,state,action,argv+i)) return 0;
+        if (!fight(*combat,characters,state,world,action,argv+i)) return 0;
     } else if (characterAction) {
         CombatId actor{};
         int before{};
@@ -423,7 +485,10 @@ int execute(int argc, char** argv) {
             world.spawn({id, argv[i+1], number<double>(argv[i+2]), number<double>(argv[i+3]), number<double>(argv[i+4])});
         } else {
             auto x = number<double>(argv[i+1]), y = number<double>(argv[i+2]), z = number<double>(argv[i+3]);
-            if (action == "--move") world.move(id, x, y, z);
+            if (action == "--move") {
+                world.move(id, x, y, z);
+                if (cfg.population) combat->encounters().refresh();
+            }
             else {
                 world.setVelocity(id, x, y, z);
                 manual(world, monitor, argv[i+4]);

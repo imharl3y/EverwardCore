@@ -39,7 +39,7 @@ std::vector<Migration> scripts(std::filesystem::path const& root) {
     for (auto const& entry : std::filesystem::directory_iterator(root))
         if (entry.is_regular_file() && entry.path().extension() == ".sql") paths.push_back(entry.path());
     std::sort(paths.begin(), paths.end());
-    if (paths.size() < 11) throw std::runtime_error("Missing core migrations");
+    if (paths.size() < 16) throw std::runtime_error("Missing core migrations");
     std::vector<Migration> result;
     for (auto const& path : paths) {
         auto name = path.filename().string();
@@ -91,7 +91,8 @@ void db::checkTables(Rows const& tables) {
         names.erase("everward_map");
         names.erase("everward_characters");
         names.erase("everward_items");
-        for (auto table : {"everward_mastery","everward_vitals","everward_enemies","everward_cooldowns","everward_impacts"})
+        for (auto table : {"everward_mastery","everward_vitals","everward_enemies","everward_cooldowns","everward_impacts",
+                           "everward_population","everward_participants","everward_actors","everward_dormant","everward_loot"})
             names.erase(table);
         if (names.empty()) return;
     }

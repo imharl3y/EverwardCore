@@ -3,6 +3,7 @@
 #include "game/Abilities.hpp"
 #include "game/Battle.hpp"
 #include "game/Damage.hpp"
+#include "game/Encounters.hpp"
 #include "game/Mastery.hpp"
 #include "game/World.hpp"
 
@@ -16,7 +17,8 @@ namespace everward {
 class Combat {
 public:
     using Events = std::function<void(std::string const&, std::string const&)>;
-    Combat(World&, std::map<CombatId, Character>&, Battle&, std::filesystem::path const&, Events);
+    Combat(World&, std::map<CombatId, Character>&, Battle&, std::filesystem::path const&, Events, bool population = false);
+    Encounters& encounters();
     void sync();
     void tick();
     void spawn(Entity const&, int level);
@@ -32,6 +34,8 @@ public:
     std::size_t abilityCount() const { return abilities_.size(); }
 
 private:
+    friend class Encounters;
+    std::unique_ptr<Encounters> encounters_;
     World& world_;
     std::map<CombatId, Character>& characters_;
     Battle& battle_;

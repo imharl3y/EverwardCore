@@ -46,6 +46,8 @@ Config Config::load(fs::path const& file) {
     bool terrainSeen = false, sceneSeen = false;
     std::string accounts, levels, equipment, combat;
     bool combatSeen = false;
+    bool populationSeen = false;
+    std::string population;
     bool accountsSeen = false, levelsSeen = false, equipmentSeen = false;
     bool backendSeen = false, databaseSeen = false, logSeen = false;
     std::size_t number = 0;
@@ -88,6 +90,8 @@ Config Config::load(fs::path const& file) {
             assign(equipmentSeen, equipment);
         else if (key == "combat")
             assign(combatSeen, combat);
+        else if (key == "population")
+            assign(populationSeen, population);
         else
             invalid(number, "Unknown configuration setting");
     }
@@ -129,13 +133,18 @@ Config Config::load(fs::path const& file) {
     };
     for (auto const& path : {result.terrain, result.scene, result.accounts, result.levels, result.equipment})
         protect(path);
+    if (populationSeen && population != "on" && population != "off")
+        throw std::runtime_error("Set population to on or off");
+    result.population = population == "on";
+    if (result.population && combat.empty()) throw std::runtime_error("Population requires combat rules");
+    if (!result.equipment.empty()) protect(result.equipment.parent_path() / "loot.json");
     if (!combat.empty()) {
         result.combat = fs::canonical(location.parent_path() / fs::path{std::u8string(combat.begin(),combat.end())});
         if (result.accounts.empty() || result.combat / "levels.json" != result.levels ||
             result.combat / "equipment.json" != result.equipment)
             throw std::runtime_error("Combat requires character mode with levels.json and equipment.json in its directory");
         for (auto name : {"combat.json","gear.json","damage-extra.json","attribute-perks.json","crafting.json",
-                          "mastery.sqlite","ability-rules.sqlite"}) {
+                          "mastery.sqlite","ability-rules.sqlite","population.sqlite"}) {
             auto path = result.combat / name;
             protect(path);
             if (path.extension() == ".sqlite")

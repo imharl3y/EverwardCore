@@ -23,10 +23,17 @@ void increment(Id& count) {
 } // namespace
 
 Combat::Combat(World& world, std::map<Id, Character>& characters, Battle& battle,
-               std::filesystem::path const& dir, Events emit)
+               std::filesystem::path const& dir, Events emit, bool population)
     : world_(world), characters_(characters), battle_(battle), levels_(dir / "levels.json"),
       damage_(dir), mastery_(dir), abilities_(dir), emit_(std::move(emit)) {
+    if (population) encounters_ = std::make_unique<Encounters>(*this,dir);
+    else check(battle.population.catalog.empty(),"World requires population=on");
     sync();
+}
+
+Encounters& Combat::encounters() {
+    check(bool(encounters_), "Enable population in the world config");
+    return *encounters_;
 }
 
 Id Combat::after(Id ticks) const {
@@ -44,6 +51,7 @@ void Combat::resize(Id id, int before) {
 }
 
 void Combat::sync() {
+    if (encounters_) encounters_->sync();
     for (auto const& [id,c] : characters_) {
         mastery_.validate(c);
         levels_.validate(c);
@@ -67,6 +75,7 @@ void Combat::sync() {
 }
 
 void Combat::spawn(Entity const& entity, int level) {
+    check(!encounters_ || entity.id < spawnBase, "ID reserved for population");
     Enemy e{entity.name,level,damage_.enemyHealth(entity.name,level)};
     world_.spawn(entity);
     battle_.enemies.emplace(entity.id,std::move(e));
@@ -109,6 +118,7 @@ int Combat::roll(Id id, Enemy const& e, int slot, std::string const& kind, Abili
 
 void Combat::attack(Id id, Id target, int slot, std::string const& kind) {
     requireAlive(id);
+    if (encounters_ && target >= spawnBase) encounters_->requireParticipant(id);
     auto& v = battle_.players.at(id);
     check(v.attackReady <= after(), "Weapon on cooldown");
     check(battle_.enemies.contains(target) && battle_.enemies.at(target).health, "Expected living enemy");
@@ -123,6 +133,7 @@ void Combat::attack(Id id, Id target, int slot, std::string const& kind) {
 
 void Combat::cast(Id id, Id target, int slot, int index) {
     requireAlive(id);
+    if (encounters_ && target >= spawnBase) encounters_->requireParticipant(id);
     check(battle_.enemies.contains(target) && battle_.enemies.at(target).health, "Expected living enemy");
     auto& c = characters_.at(id);
     auto& v = battle_.players.at(id);
@@ -179,13 +190,15 @@ void Combat::strike(Impact const& hit) {
     emit_("combat.hit","id="+to_string(hit.source)+" target="+to_string(hit.target)+
           " damage="+to_string(amount)+" remaining="+to_string(e.health));
     if (e.health) {
-        if (!e.target) e.attackReady = after(damage_.enemyCooldown());
+        if (encounters_ && hit.target >= spawnBase) encounters_->hit(hit.target,hit.source);
+        else if (!e.target) e.attackReady = after(damage_.enemyCooldown());
         e.target = hit.source;
         e.slot = hit.slot;
         return;
     }
     e.target = e.attackReady = 0;
     e.respawn = after(60 * World::ticksPerSecond); // Unmarked creature default.
+    if (encounters_ && hit.target >= spawnBase) encounters_->kill(hit.target,hit.source);
     increment(v.kills);
     auto before = maximum(hit.source);
     auto awarded = stats.xp > 0 ? levels_.award(c,stats.xp) : 0;
@@ -197,17 +210,19 @@ void Combat::strike(Impact const& hit) {
 
 void Combat::retaliate(Id id, Enemy& e) {
     auto actor = e.target;
-    if (!actor || after() < e.attackReady || !reachable(id,actor,damage_.enemyReach())) return;
+    bool managed = encounters_ && id >= spawnBase;
+    if (!actor || (!managed && after() < e.attackReady) || !reachable(id,actor,damage_.enemyReach())) return;
     auto& v = battle_.players.at(actor);
     auto stats = damage_.enemy(e.base,e.level,characters_.at(actor),levels_,e.slot);
     v.health = std::max(0.,v.health-stats.damage);
     v.healAt = after(damage_.regenDelay());
-    e.attackReady = after(damage_.enemyCooldown());
+    if (!managed) e.attackReady = after(damage_.enemyCooldown());
     emit_("combat.incoming","id="+to_string(actor)+" source="+to_string(id)+" damage="+to_string(stats.damage));
     if (v.health > 0) return;
     increment(v.deaths);
     v.respawn = after(damage_.respawnTicks());
     world_.setVelocity(actor,0,0,0);
+    if (encounters_) encounters_->clearTarget(actor);
     for (auto& [key,enemy] : battle_.enemies)
         if (enemy.target == actor) enemy.target = enemy.attackReady = 0;
     std::erase_if(battle_.pending,[&](auto const& p){ return p.source == actor; });
@@ -221,13 +236,16 @@ void Combat::respawn(Id id) {
     v.health = maximum(id);
     v.mana = 100;
     v.attackReady = v.respawn = v.healAt = v.manaAt = 0;
+    if (encounters_) encounters_->refresh();
     emit_("combat.respawn","id="+to_string(id));
 }
 
 void Combat::tick() {
     resolve();
+    if (encounters_) encounters_->tick();
     auto now = after();
     for (auto& [id,e] : battle_.enemies) {
+        if (encounters_ && id >= spawnBase) continue;
         if (e.respawn && now >= e.respawn) {
             e.health = damage_.enemyHealth(e.base,e.level);
             e.respawn = 0;
