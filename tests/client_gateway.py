@@ -1,6 +1,7 @@
 """Optional application integration test. Run from a checkout nested in the local host."""
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import secrets
 import sqlite3
@@ -14,13 +15,14 @@ CORE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(CORE / "tools"), str(CORE / "tests")]
 import journal
 import physics
-from client_world import Accounts, configuration, preview
+from client_world import Accounts, configuration, preview, saved_world
 from server.local_world import LocalWorld
+from server.world.runtime_link import RuntimeLink
 from server.world.standalone import StandaloneBridge, standalone_characters
 from server.game_access import LEASE_ENV
 
 
-def test(exe, root, legacy):
+def test(exe, root, legacy, mysql=False):
     journal.fixtures(root)
     physics.fixtures(root)
     levels = root / "levels.json"
@@ -89,6 +91,60 @@ def test(exe, root, legacy):
         if legacy:
             assert not service.activation
     assert service.moves and service.views >= 2
+    if not legacy:
+        if mysql:
+            # The opt-in integration suite requires an empty disposable schema.
+            conn = {k:os.environ["EVERWARD_MYSQL_"+k.upper()]
+                    for k in ("host","port","user","password","database")}
+            conn["port"] = int(conn["port"])
+            assert conn["database"].startswith("check_"), "Use a dedicated check_ database"
+            (root/"mysql").mkdir()
+            (root/"mysql/connection.local.json").write_text(json.dumps(conn), encoding="utf8")
+            seed = settings["database"]
+            config.write_text(config.read_text(encoding="utf8").replace(
+                "backend=sqlite\ndatabase=world.sqlite", "backend=mysql"), encoding="utf8")
+            settings = configuration(config)
+            for op in (["--migrate"], ["--seed-sqlite",seed]):
+                subprocess.run([exe,"--config",config,"--sql",CORE/"sql",*op], check=True, timeout=30)
+        args = [sys.executable, "-I", "-B", CORE/"tools/client_world.py", "--launcher", "--check",
+                "--config", config, "--profile-source", source, "--executable", exe]
+        for login, name, ok in ((token, "", True), (token, "Unknown", False), ("invalid", "", False)):
+            env = {k:v for k,v in os.environ.items() if not k.startswith("EVERWARD_MYSQL_")}
+            check = subprocess.run(args, env=dict(env, NW_LOGIN_TOKEN=login, EVERWARD_CHARACTER=name),
+                                   capture_output=True, text=True, timeout=15)
+            assert (check.returncode == 0) == ok, check.returncode
+            assert token not in check.stdout+check.stderr
+            if mysql:
+                assert conn["password"] not in check.stdout+check.stderr
+        assert accounts.owner_of(token)==owner
+        def session():
+            return saved_world(exe, settings, source, token, "")
+        discovery = dict(ref="a"*32, other="b"*32, territory=44, value=0)
+        with session() as (q, service), RuntimeLink(q, owner, lease=lease) as link:
+            try:
+                with session():
+                    raise AssertionError("second writer accepted")
+            except RuntimeError as exc:
+                assert "lock" in str(exc)
+            link.enter(cid)
+            link.send_and_poll("track", [255,2,2])
+            time.sleep(.25)
+            assert link.send_and_poll("discover", discovery)["result"]["new"]
+            tick = link.state["tick"]
+        assert service.saved
+        # Disconnect without a leave. MySQL commits at the authenticated
+        # leave itself, whereas SQLite publishes after the host closes.
+        try:
+            with session() as (q, service):
+                raise InterruptedError("synthetic failure")
+        except InterruptedError:
+            pass
+        with session() as (q, service), RuntimeLink(q, owner, lease=lease) as link:
+            restored = link.enter(cid)
+            assert restored["tick"]>=tick and restored["position"]==[255,2,2]
+            assert not link.send_and_poll("discover", discovery)["result"]["new"]
+        assert service.saved
+        print("Launcher identity, writer lock, restart, interrupted save and discovery persistence passed")
     accounts.release(lease)
     accounts.logout(token)
     assert not list(root.glob("everward-*"))
@@ -99,4 +155,4 @@ def test(exe, root, legacy):
 if __name__ == "__main__":
     for legacy in (False, True):
         with tempfile.TemporaryDirectory() as tmp:
-            test(Path(sys.argv[1]).resolve(), Path(tmp), legacy)
+            test(Path(sys.argv[1]).resolve(), Path(tmp), legacy, sys.argv[2:]==["--mysql"])

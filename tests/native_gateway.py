@@ -1,7 +1,8 @@
-"""Direct process test for the C++ world gateway. No host modules, game or network."""
+"""Direct C++ process test. Optional --mysql requires a dedicated empty disposable schema."""
 from contextlib import closing, contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import secrets
 import sqlite3
@@ -21,7 +22,7 @@ def digest(key):
     return hashlib.sha256(key.encode()).digest()
 
 
-def test(exe, sql, root):
+def test(exe, sql, root, mysql=False):
     journal.fixtures(root)
     physics.fixtures(root)
     catalog = root / "stations.json"
@@ -77,8 +78,9 @@ def test(exe, sql, root):
         db.execute("INSERT INTO everward_preview VALUES(6,?,1,'null')", (world,))
 
     @contextmanager
-    def run(login, *, revoked=False):
-        with subprocess.Popen([*args, "--gateway", "1", queue], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    def run(login, *, rejected=False, persist=False, saved=False):
+        action = "--gateway-save" if persist else "--gateway"
+        with subprocess.Popen([*args, action, "1", queue], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, cwd=root) as proc:
             timer = threading.Timer(20, proc.kill)
             timer.start()
@@ -88,18 +90,21 @@ def test(exe, sql, root):
                 ready = proc.stdout.readline()
                 assert json.loads(ready)["event"] == "ready"
                 yield
-                if not revoked:
+                if not rejected:
                     proc.stdin.close()
-                assert proc.wait(timeout=4) == int(revoked)
+                assert proc.wait(timeout=4) == int(rejected)
                 reply, log = proc.stdout.read(), proc.stderr.read()
                 assert all(x.encode() not in ready+reply+log for x in (token,second,lease))
-                assert json.loads(reply)["event"] == ("rejected" if revoked else "closed")
+                report = json.loads(reply)
+                assert report["event"] == ("rejected" if rejected else "closed")
+                if not rejected:
+                    assert report["saved"] is saved
             finally:
                 timer.cancel()
                 if proc.poll() is None:
                     proc.kill()
 
-    def ask(kind, data, *, cid=1):
+    def ask(kind, data, *, cid=1, wait=True):
         key = str(uuid.uuid4())
         profile = kind=="preference"
         table = "local_profile_requests" if profile else "local_collision_requests"
@@ -113,6 +118,8 @@ def test(exe, sql, root):
                     db.execute("INSERT INTO local_collision_requests VALUES(?,?,?,NULL,?,NULL)",
                                (key,kind,cid,time.time()+5))
                     db.execute("INSERT INTO local_actor_requests VALUES(?,?)", (key,body))
+            if not wait:
+                return
             end = time.monotonic()+4
             while time.monotonic()<end:
                 reply, = db.execute(f"SELECT result FROM {table} WHERE id=?", (key,)).fetchone()
@@ -123,6 +130,58 @@ def test(exe, sql, root):
         raise AssertionError("No native queue response")
 
     base = dict(owner="owner", version=6, world_id=world, lease=lease)
+
+    def cli(*command, ok=False):
+        result = subprocess.run([*args,*command], input="", text=True, capture_output=True, timeout=30)
+        assert (result.returncode==0)==ok, result.stdout+result.stderr
+        return result.stdout+result.stderr
+
+    cli("--seed-sqlite",save)
+    for alias in (save,accounts):
+        assert "separate queue" in cli("--gateway-save","1",alias)
+    if mysql:
+        if not os.environ.get("EVERWARD_MYSQL_DATABASE","").startswith("check_"):
+            raise ValueError("Use an empty disposable check_ database")
+        target = root / "mysql.conf"
+        target.write_text(cfg.read_text(encoding="utf8").replace(
+            "backend=sqlite\ndatabase=world.sqlite", "backend=mysql"),encoding="utf8")
+        args = [exe, "--config", target, "--sql", sql]
+        cli("--gateway","1",queue)
+        cli("--migrate",ok=True)
+        candidate = root / "seed.sqlite"
+        candidate.write_bytes(before)
+        with closing(sqlite3.connect(candidate)) as db, db:
+            db.execute("INSERT INTO everward_participants VALUES(1)")
+        assert "offline" in cli("--seed-sqlite",candidate)
+        with closing(sqlite3.connect(candidate)) as db, db:
+            db.execute("DELETE FROM everward_participants")
+            db.execute("DELETE FROM everward_migrations WHERE version=(SELECT max(version) FROM everward_migrations)")
+        invalid = candidate.read_bytes()
+        cli("--seed-sqlite",candidate)
+        assert candidate.read_bytes()==invalid
+        with closing(sqlite3.connect(accounts)) as db, db:
+            db.execute("UPDATE accounts SET created_at=101")
+        assert "authorization failed" in cli("--seed-sqlite",save)
+        with closing(sqlite3.connect(accounts)) as db, db:
+            db.execute("UPDATE accounts SET created_at=100")
+        with closing(sqlite3.connect(save)) as db, db:
+            db.execute("UPDATE everward_entities SET x=254.00000000000003 WHERE id=1")
+        original = save.read_bytes()
+        assert "world.seeded" in cli("--seed-sqlite",save,ok=True)
+        assert "world.verified" in cli("--seed-sqlite",save,ok=True)
+        with run(token,persist=True,saved=True):
+            entry = ask("link-enter",base)["result"]
+            assert entry["position"]==[254.00000000000003,2,2]
+            active = dict(base,activation_id=entry["activation_id"])
+            assert "result" in ask("exchange",dict(active,action="track",value=[255,2,2]))
+            time.sleep(.24)
+            assert ask("link-leave",active)["result"]["position"]==[255,2,2]
+        assert "Refusing to overwrite" in cli("--seed-sqlite",save)
+        with run(token,persist=True):
+            assert ask("link-enter",base)["result"]["position"]==[255,2,2]
+        assert save.read_bytes()==original
+        return
+
     with run(second):
         assert "error" in ask("link-enter",base)
     with run(token):
@@ -197,13 +256,47 @@ def test(exe, sql, root):
         assert "error" in ask("preference",dict(pref,name="chatLanguage",value=23))
         assert ask("link-leave",active)["result"]["state"]=="left"
         assert "error" in ask("view",dict(active,from_tick=None))
-    with run(token,revoked=True):
+    with run(token,persist=True):
+        entry = ask("link-enter",base)["result"]
+        active = dict(base,activation_id=entry["activation_id"])
+        assert "error" in ask("link-leave",dict(active,activation_id="stale"))
+    with run(token,persist=True):
+        entry = ask("link-enter",base)["result"]
+        active = dict(base,activation_id=entry["activation_id"])
+        assert ask("exchange",dict(active,action="jump",value=None))["result"]["jumped"]
+        assert ask("link-leave",active)["result"]["state"]=="left"
+    with run(token,rejected=True,persist=True):
         assert ask("link-enter",base)["result"]["state"]=="entered"
         with closing(sqlite3.connect(accounts)) as db, db:
             db.execute("UPDATE game_leases SET expires_at=0")
     assert save.read_bytes()==before
+    with closing(sqlite3.connect(accounts)) as db, db:
+        db.execute("UPDATE game_leases SET expires_at=4102444800")
+    with run(token,persist=True,saved=True):
+        entry = ask("link-enter",base)["result"]
+        active = dict(base,activation_id=entry["activation_id"])
+        assert "result" in ask("exchange",dict(active,action="track",value=[255,2,2]))
+        time.sleep(.24)
+        receipt = ask("link-leave",active)
+        assert receipt["result"]["state"]=="left" and receipt["result"]["position"]==[255,2,2]
+        with closing(sqlite3.connect(save)) as db:
+            assert db.execute("SELECT tick FROM everward_world").fetchone()==(receipt["tick"],)
+    with run(token,persist=True):
+        entry = ask("link-enter",base)["result"]
+        assert entry["position"]==[255,2,2]
+        active = dict(base,activation_id=entry["activation_id"])
+        assert ask("link-leave",active)["result"]["state"]=="left"
+        # An earlier successful leave cannot authorize publishing an interrupted stay.
+        assert ask("link-enter",base)["result"]["state"]=="entered"
+    with run(token,persist=True,rejected=True):
+        entry = ask("link-enter",base)["result"]
+        with closing(sqlite3.connect(save)) as db, db:
+            db.execute("UPDATE everward_world SET revision=revision+1")
+        changed = save.read_bytes()
+        ask("link-leave",dict(base,activation_id=entry["activation_id"]),wait=False)
+    assert save.read_bytes()==changed
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        test(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(tmp))
+        test(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(tmp), sys.argv[3:]==["--mysql"])

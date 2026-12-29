@@ -1,4 +1,4 @@
-"""Open a disposable local world for the existing standalone launcher."""
+"""Run the local C++ world from a signed-in launcher or an interactive terminal."""
 import argparse
 from contextlib import closing, contextmanager
 import getpass
@@ -34,10 +34,11 @@ def configuration(path):
             value = (path.parent / value).resolve(strict=True)
         if key != "log":
             settings[key] = value
-    if (settings.get("backend") != "sqlite" or settings.get("quests") != "on"
-            or "accounts" not in settings or "database" not in settings or "terrain" not in settings
+    if (settings.get("backend") not in ("sqlite", "mysql") or settings.get("quests") != "on"
+            or ("database" in settings) != (settings.get("backend") == "sqlite")
+            or "accounts" not in settings or "terrain" not in settings
             or settings["accounts"].name != "accounts.sqlite"):
-        raise ValueError("Expected a Phase 9 SQLite config with terrain and local accounts")
+        raise ValueError("Expected a Phase 9 world config with terrain and local accounts")
     return settings
 
 
@@ -47,16 +48,87 @@ def copy_database(source, dest):
             db.backup(out)
 
 
+def mysql_environment(directory):
+    # These values are passed exclusively to the native child. The client
+    # host, launcher and game never need the database password.
+    values = json.loads((directory / "connection.local.json").read_text(encoding="utf-8-sig"))
+    if (not isinstance(values, dict) or set(values) != {"host","port","database","user","password"}
+            or values["host"] != "127.0.0.1" or type(values["port"]) is not int or not 0 < values["port"] <= 65535
+            or not all(isinstance(values[k],str) and values[k] for k in ("user","password","database"))):
+        raise ValueError("Invalid local MySQL configuration")
+    return {"EVERWARD_MYSQL_"+key.upper():str(value) for key,value in values.items()}
+
+
+def publish_profile(source, queue, cid, destination):
+    # Keep the import as the display source. Carry forward only the two
+    # native profile documents. Never copy the live request/lease tables.
+    copy_database(source, destination)
+    with closing(sqlite3.connect(queue.as_uri()+"?mode=ro", uri=True)) as current:
+        documents = current.execute(
+            "SELECT system,data,updated_at FROM character_state WHERE character_id=? "
+            "AND system IN ('preferences','territories')", (cid,)).fetchall()
+    with closing(sqlite3.connect(destination)) as out, out:
+        out.execute("PRAGMA foreign_keys=ON")
+        out.executemany("INSERT INTO character_state(character_id,system,data,updated_at) VALUES(?,?,?,?) "
+                        "ON CONFLICT(character_id,system) DO UPDATE SET data=excluded.data,updated_at=excluded.updated_at",
+                        [(cid, *row) for row in documents])
+        out.execute("UPDATE characters SET updated_at=CURRENT_TIMESTAMP WHERE id=?", (cid,))
+
+
+@contextmanager
+def saved_world(executable, settings, profile, token, name):
+    # A held write transaction serializes launches, including different
+    # accounts. Switch both files together after an authenticated clean leave.
+    mysql = settings["backend"] == "mysql"
+    root = profile.parent / "mysql" if mysql else settings["database"].parent / "client-world"
+    credentials = mysql_environment(root) if mysql else None
+    root.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(root / "index.sqlite", timeout=0)) as index, index:
+        try:
+            index.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            raise RuntimeError("Could not lock the C++ world. Check for another session.") from exc
+        index.execute("CREATE TABLE IF NOT EXISTS active(id INTEGER PRIMARY KEY CHECK(id=1), "
+                      "slot INTEGER NOT NULL CHECK(slot IN (0,1)))")
+        current = index.execute("SELECT slot FROM active WHERE id=1").fetchone()
+        if current:
+            slot, = current
+            if not mysql:
+                settings = dict(settings, database=root / f"world-{slot}.sqlite")
+            profile = root / f"profile-{slot}.sqlite"
+        dest = 1-current[0] if current else 0
+        with scratch(settings, profile) as (config, db, queue):
+            owner = Accounts(queue).owner_of(token)
+            if not owner:
+                raise ValueError("Login required")
+            identity = match(db, owner, name) if not mysql else match(queue, owner, name, display=True)
+            command = [executable, "--config", config, "--sql", CORE / "sql"]
+            with gateway(command, queue, identity, token, persistent=True, database_env=credentials) as service:
+                yield queue, service
+            if not service.views:
+                return
+            if not service.saved or Accounts(queue).owner_of(token) != owner:
+                raise RuntimeError("No safe world checkpoint confirmed. Check the session log.")
+            if not mysql:
+                copy_database(db, root / f"world-{dest}.sqlite")
+            publish_profile(profile, queue, identity.id, root / f"profile-{dest}.sqlite")
+            index.execute("INSERT OR REPLACE INTO active VALUES(1,?)", (dest,))
+    print("EverwardCore world saved.", flush=True)
+
+
 @contextmanager
 def scratch(settings, profile):
     # GameAccess locates accounts.sqlite next to the local world. Only a fresh,
     # private queue lives there. Never point the native server at the live save.
     with tempfile.TemporaryDirectory(prefix="everward-") as tmp:
         path = Path(tmp)
-        db = path / "preview.sqlite"
-        copy_database(settings["database"], db)
+        db = None
+        if settings["backend"] == "sqlite":
+            db = path / "preview.sqlite"
+            copy_database(settings["database"], db)
+            settings = dict(settings, database=db)
         config = path / "preview.conf"
-        config.write_text("".join(f"{key}={value}\n" for key, value in dict(settings, database=db).items()),
+        config.write_text("".join(f"{key}={value}\n" for key, value in settings.items()),
                           encoding="utf-8")
         fd, filename = tempfile.mkstemp(dir=settings["accounts"].parent, prefix="everward-", suffix=".sqlite")
         os.close(fd)
@@ -73,11 +145,15 @@ def scratch(settings, profile):
                 Path(filename + suffix).unlink(missing_ok=True)
 
 
-def match(db, owner, name):
+def match(db, owner, name, *, display=False):
+    # In MySQL mode this is a candidate only. The C++ server verifies the
+    # authenticated account binding, UUID and name against the loaded world.
+    query = ("SELECT id,uuid,name FROM characters WHERE source IS NULL AND deleted_at IS NULL AND owner=?"
+             if display else "SELECT id, character_uuid, name FROM everward_characters "
+             "JOIN everward_entities ON id=entity_id WHERE owner_key=?")
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as native:
-        rows = native.execute("SELECT id, character_uuid, name FROM everward_characters "
-                              "JOIN everward_entities ON id=entity_id WHERE owner_key=? AND name=? COLLATE NOCASE",
-                              (owner, name)).fetchall()
+        rows = native.execute(query+" AND (?='' OR name=? COLLATE NOCASE) ORDER BY id LIMIT ?",
+                              (owner, name, name, 2 if name else 1)).fetchall()
     if len(rows) != 1:
         raise ValueError("Character unavailable for this account in the native world")
     cid, uid, canonical = rows[0]
@@ -144,9 +220,9 @@ def run_gateway(queue, service, token):
                     service.poll()
         finally:
             if gateway.poll() is None:
-                print("Preview ended. Close the test client to finish launcher cleanup.", flush=True)
+                print("World stopped. Close the test client to finish launcher cleanup.", flush=True)
         if gateway.returncode:
-            return gateway.returncode
+            raise RuntimeError(f"Client host failed with exit code {gateway.returncode}")
         if not service.views:
             raise RuntimeError("Client exited before receiving a native world view")
         print(f"Session complete. Native views {service.views}, movement requests {service.moves}.")
@@ -155,39 +231,57 @@ def run_gateway(queue, service, token):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=CORE / "configs/phase9.local.conf")
+    parser.add_argument("--config", type=Path)
     parser.add_argument("--profile-source", type=Path, default=CORE / "var/client-profile.sqlite")
     parser.add_argument("--executable", type=Path, default=CORE / "build-win/Release/worldserver.exe")
     parser.add_argument("--character")
+    parser.add_argument("--launcher", action="store_true", help="use the desktop launcher's existing login")
+    parser.add_argument("--preview", action="store_true", help="discard all world changes on exit")
     parser.add_argument("--legacy-bridge", action="store_true", help="use the previous Python queue adapter")
     parser.add_argument("--check", action="store_true", help="verify the signed-in native session without opening a game")
     args = parser.parse_args()
-    settings = configuration(args.config.resolve(strict=True))
+    temporary = args.preview or args.legacy_bridge
+    mysql_config = CORE / "configs/mysql.local.conf"
+    default = mysql_config if mysql_config.is_file() and not temporary else CORE / "configs/phase9.local.conf"
+    settings = configuration((args.config or default).resolve(strict=True))
+    if temporary and settings["backend"] != "sqlite":
+        parser.error("Disposable sessions require a SQLite seed")
     profile = args.profile_source.resolve(strict=True)
     executable = args.executable.resolve(strict=True)
     if not (HOST / "tools/run_client.py").is_file():
         raise ValueError("This entry point requires the local launcher checkout")
-    if not sys.stdin.isatty():
-        raise ValueError("Sign in from an interactive terminal")
-    print("EverwardCore | Temporary movement preview. World changes are discarded on exit.")
+    if args.launcher and (args.legacy_bridge or args.preview):
+        parser.error("Desktop launch requires the native saved world")
     accounts = Accounts(settings["accounts"])
-    name = args.character or input("Character name: ").strip()
-    login = input("Launcher account: ").strip()
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
-        _, token = accounts.login(login, getpass.getpass("Password: "))
+    print("EverwardCore | " + ("Temporary session" if temporary else "Local C++ world via "+settings["backend"]))
+    if args.launcher:
+        name = (args.character or os.environ.pop("EVERWARD_CHARACTER", "")).strip()
+        token = os.environ.pop("NW_LOGIN_TOKEN", "")
+        if not token or not accounts.owner_of(token):
+            raise ValueError("Sign in again through the launcher")
+    else:
+        if not sys.stdin.isatty():
+            raise ValueError("Sign in from an interactive terminal")
+        name = args.character or input("Character name: ").strip()
+        login = input("Launcher account: ").strip()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            _, token = accounts.login(login, getpass.getpass("Password: "))
     try:
-        with preview(executable, settings, profile, token, name, legacy=args.legacy_bridge) as (queue, service):
+        session = (preview(executable, settings, profile, token, name, legacy=args.legacy_bridge) if temporary
+                   else saved_world(executable, settings, profile, token, name))
+        with session as (queue, service):
             if args.check:
                 print("Native authorization and profile match passed. No client started.")
                 return 0
             return run_gateway(queue, service, token)
     finally:
-        accounts.logout(token)
+        if not args.launcher:
+            accounts.logout(token)
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
     except (ValueError, OSError, RuntimeError, sqlite3.Error, Refused, getpass.GetPassWarning) as exc:
-        sys.exit(f"Preview stopped: {exc}")
+        sys.exit(f"EverwardCore stopped: {exc}")

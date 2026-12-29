@@ -286,6 +286,7 @@ struct Link {
     Presentation display;
     std::string activation{}, lease{};
     Id moves{}, views{};
+    bool saved{};
     Vec3 login{};
 
     std::string gm(Field const& input) {
@@ -397,6 +398,7 @@ struct Link {
         if (enter || kind=="link-leave") {
             accept(data.size()==(enter ? 4u : 5u));
             accept(engine.apply(enter ? "enter" : "leave"));
+            saved = false;
             std::string status = enter ? (activation.empty()?"entered":"active") : "left";
             if (activation.empty()) {
                 activation = newUuid();
@@ -412,6 +414,8 @@ struct Link {
             position();
             result << '}';
             if (!enter) {
+                validateLease(key.text);
+                saved = engine.checkpoint();
                 activation.clear();
                 lease.clear();
             }
@@ -531,7 +535,8 @@ int Gateway::run(std::filesystem::path const& queue, std::string const& ready) {
         if (work) link.batch();
         std::this_thread::sleep_for(3ms);
     }
-    std::cout << R"({"event":"closed","moves":)" << link.moves << R"(,"views":)" << link.views << '}' << std::endl;
+    std::cout << R"({"event":"closed","moves":)" << link.moves << R"(,"views":)" << link.views
+              << R"(,"saved":)" << std::boolalpha << (link.saved && link.activation.empty()) << '}' << std::endl;
     return 0;
 }
 

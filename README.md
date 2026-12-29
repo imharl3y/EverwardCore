@@ -4,7 +4,7 @@ EverwardCore is a standalone C++23 simulation. The C++ process listens on no net
 
 For a fresh clone, start with [Build from source](#build-from-source) or [Docker](#docker). The Windows launcher is included. Executables and private world data stay local.
 
-For an existing local host checkout, [Play-EverwardCore.bat](Play-EverwardCore.bat) opens an isolated [client movement preview](docs/client-world.md). C++ now serves the world queue directly. Python still handles startup, sign-in and the original client's network transport. The normal launcher continues to use the saved Python world.
+For an existing local host checkout, [Play-EverwardCore.bat](Play-EverwardCore.bat) opens the [saved C++ client world](docs/client-world.md). The desktop launcher can use the same server with its existing login. See [MySQL layout and migration](docs/mysql-world.md). Python still handles startup, sign-in and the original client's network transport.
 
 ## Try the Windows build
 
@@ -47,7 +47,7 @@ The scout travels two metres in 30 ticks and crosses a region boundary. Both que
 
 The design follows TrinityCore's separation of common utilities, persistence, game logic and a thin worldserver executable. The schema and implementation are independent. The build, default linear world and automated tests need no external game assets.
 
-The scheduler runs at 30 Hz with up to five catch-up steps per update. Continuous mode reports dropped steps and saves every five seconds and on orderly shutdown. Each save replaces the full population in a transaction. Regions are 256 m squares in XY. Radius queries use XYZ. The catch-up limit, region size and save interval are implementation choices. Position, identity and world tick persist. Velocity resets at process exit. The local account service handles login. The C++ server validates sessions for its CLI. The optional client preview uses the existing Python gateway and discards simulation changes on exit.
+The scheduler runs at 30 Hz with up to five catch-up steps per update. Continuous mode reports dropped steps and saves every five seconds and on orderly shutdown. Each save replaces the full population in a transaction. Regions are 256 m squares in XY. Radius queries use XYZ. The catch-up limit, region size and save interval are implementation choices. Position, identity and world tick persist. Velocity resets at process exit. The local account service handles login. The C++ server validates sessions for its CLI. The client gateway checkpoints on an authenticated safe logout. Use `--preview` with the client launcher for a disposable session.
 
 ## Phase 9 quests and dialogue
 

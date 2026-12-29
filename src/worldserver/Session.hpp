@@ -8,10 +8,11 @@ class World;
 class Combat;
 class Trades;
 class Characters;
+class Database;
 struct Checkpoint;
 
-// A single inherited pipe serves a single authenticated character. The
-// caller owns the isolated world and must discard it when this returns.
-int session(World&, Combat&, Trades&, Checkpoint&, Characters&, CombatId, std::filesystem::path const&);
+// The caller owns the isolated world. Only --gateway-save supplies a working
+// database, which may be published after a successful saved close.
+int session(World&, Combat&, Trades&, Checkpoint&, Characters&, CombatId, std::filesystem::path const&, Database*);
 
 } // namespace everward

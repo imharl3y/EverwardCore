@@ -49,6 +49,7 @@ class Gateway:
         self.process = process
         self.character = character
         self.views = self.moves = 0
+        self.saved = False
 
     def check(self):
         if self.process.poll() is not None:
@@ -64,13 +65,17 @@ class Gateway:
         if report["event"] != "closed":
             raise RuntimeError("Native gateway did not confirm shutdown")
         self.views, self.moves = report["views"], report["moves"]
+        self.saved = report.get("saved") is True
 
 
 @contextmanager
-def gateway(command, queue, character, token):
+def gateway(command, queue, character, token, *, persistent=False, database_env=None):
     world_id = stage(queue, character)
     env = {key: value for key, value in os.environ.items() if key not in {"NW_LOGIN_TOKEN", "NW_GAME_LEASE"}}
-    with subprocess.Popen([*command, "--gateway", str(character.id), queue], stdin=subprocess.PIPE,
+    if database_env:
+        env.update(database_env)
+    mode = "--gateway-save" if persistent else "--gateway"
+    with subprocess.Popen([*command, mode, str(character.id), queue], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, env=env) as process:
         service = Gateway(process, character)
         replies = Queue()
@@ -86,7 +91,7 @@ def gateway(command, queue, character, token):
             if (ready.get("event") != "ready" or ready["participant"] or ready["id"] != character.id
                     or ready["uuid"] != character.uuid or ready["name"] != character.name):
                 raise RuntimeError("Native gateway rejected the account, queue or profile")
-            print(f"Native gateway ready for {character.name} at tick {ready['tick']}.", flush=True)
+            print(f"Native gateway ready at tick {ready['tick']}.", flush=True)
             note = Path(f"{queue}.service.json")
             note.write_text(json.dumps(dict(pid=process.pid, interface=VERSION, world_id=world_id,
                                             started=time.time())), encoding="utf-8")

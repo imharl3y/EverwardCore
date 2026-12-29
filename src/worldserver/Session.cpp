@@ -80,7 +80,7 @@ struct Preview {
     Clock::time_point last{};
     std::optional<Vec3> goal{};
     Vec3 velocity{};
-    bool edgeHeld{};
+    bool edgeHeld{}, leftAtEdge{};
     std::uint64_t edgeSince{}, lastTrack{};
 
     bool entered() const {
@@ -187,6 +187,7 @@ struct Preview {
         }
         if (line=="quit" || line=="leave") {
             if (!entered()) return line=="quit";
+            leftAtEdge = edgeHeld;
             goal.reset();
             steer();
             trades.cancel(id);
@@ -319,7 +320,7 @@ constexpr auto rejected = R"({"event":"rejected"})";
 } // namespace
 
 int session(World& world, Combat& combat, Trades& trades, Checkpoint& state, Characters& auth, CombatId id,
-            std::filesystem::path const& queue) {
+            std::filesystem::path const& queue, Database* working) {
     try {
         auth.requirePlayer(id);
         if (!state.battle.population.participants.empty()) {
@@ -331,7 +332,21 @@ int session(World& world, Combat& combat, Trades& trades, Checkpoint& state, Cha
             if (!world.map()) throw std::runtime_error("Gateway requires terrain");
             Gateway gateway{auth,world,combat,trades,state,id,
                 [&](std::string_view line){return preview.command(line);},
-                [&](Presentation const& display){return preview.clientView(display);}};
+                [&](Presentation const& display){return preview.clientView(display);},
+                [&] {
+                    if (!working || preview.leftAtEdge || !state.battle.population.participants.empty())
+                        return false;
+                    auto const& player = state.battle.players.at(id);
+                    auto const& body = world.body(id);
+                    if (player.health<=0 || player.respawn || !body.grounded || body.ceiling || body.blocked)
+                        return false;
+                    // The next session restores a stationary body from the saved
+                    // coordinates. Require support on that same layer.
+                    auto point = Navigation(world.map()).stand(body.feet);
+                    if (!point || std::abs(point->z-body.feet.z)>1e-7) return false;
+                    working->save({world.tick(),world.snapshot(),state.profiles,state.battle});
+                    return true;
+                }};
             return gateway.run(queue,preview.snapshot("ready"));
         }
         std::cout << preview.snapshot("ready") << std::endl;

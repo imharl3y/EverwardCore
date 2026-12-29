@@ -25,6 +25,7 @@ struct Gateway {
     CombatId id;
     std::function<bool(std::string_view)> apply;
     std::function<std::string(Presentation const&)> view;
+    std::function<bool()> checkpoint;
     int run(std::filesystem::path const& queue, std::string const& ready);
 };
 
