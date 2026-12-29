@@ -82,12 +82,16 @@ class Service:
         self.lease = self.activation = None
         self.last_step = self.last_check = 0
         self.views = self.moves = 0
+        self.edge_held = False
 
     def step(self, command):
         state = self.request(command)
         self.last_step = time.monotonic()
         if state["participant"] != (command != "leave"):
             raise RuntimeError("Native participation mismatch")
+        if state.get("edgeHeld") and not self.edge_held:
+            print(f"Stopped at unsupported edge {state['position']} on tick {state['tick']}.", flush=True)
+        self.edge_held = bool(state.get("edgeHeld"))
         return state
 
     def exchange(self, action, value):

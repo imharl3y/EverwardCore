@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import secrets
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,19 @@ import physics
 def test(exe, sql, root):
     journal.fixtures(root)
     physics.fixtures(root)
+    # A two-metre cut in the first terrain tile. The wall test stays on
+    # flat ground at y=2. Increasing y crosses the unsupported lip at y=3.
+    with (root / "map.terrain").open("r+b") as terrain:
+        terrain.seek(4096 + 4 * 8 * 2)
+        terrain.write(bytes(3 * 8 * 2))
+    # A supported crossing two metres to the east over the same cut.
+    with closing(sqlite3.connect(root / "geometry.sqlite")) as geometry, geometry:
+        geometry.execute("INSERT INTO bounds VALUES (3,255.5,256.5,2.5,7,2,2)")
+        geometry.execute("INSERT INTO instances VALUES (3,3,?)",
+                         (struct.pack("<12d", 1,0,0, 0,1,0, 0,0,1, 255.5,2.5,2),))
+        geometry.execute("INSERT INTO parts VALUES (3,3,?,?)",
+                         (struct.pack("<6d", .5,.5, 2.25,2.25, 0,0),
+                          struct.pack("<18d", 0,0,0, 1,0,0, 1,4.5,0, 0,0,0, 1,4.5,0, 0,4.5,0)))
     state, accounts, cfg = root / "world.sqlite", root / "accounts.sqlite", root / "test.conf"
     cfg.write_text("backend=sqlite\ndatabase=world.sqlite\naccounts=accounts.sqlite\nlevels=levels.json\n"
                    "equipment=equipment.json\ncombat=.\npopulation=on\ntrades=on\nquests=on\n"
@@ -95,6 +109,36 @@ def test(exe, sql, root):
     for token in (unknown, guest):
         with session(token, code=1):
             pass
+
+    with session() as send:
+        send("enter")
+        send("track 254 7 2")
+        for _ in range(5):
+            time.sleep(.08)
+            edge = send("view")
+        assert edge["grounded"] and edge["edgeHeld"] and edge["blocked"], edge
+        assert 2.5 < edge["position"][1] <= 3 and edge["position"][2] == 2
+        # A lower destination allows a real fall. Never assign a requested Z.
+        send("track 254 5 0")
+        time.sleep(.12)
+        falling = send("view")
+        assert not falling["edgeHeld"] and not falling["grounded"] and 0 < falling["position"][2] < 2
+        for _ in range(8):
+            time.sleep(.10)
+            landed = send("view")
+        assert landed["grounded"] and landed["position"] == [254, 5, 0]
+        send("quit")
+
+    with session() as send:
+        send("enter")
+        for target in ("256 2 2", "256 7 2"):
+            send("track " + target)
+            for _ in range(9):
+                time.sleep(.09)
+                over = send("view")
+                assert not over["edgeHeld"] and over["grounded"] and over["position"][2] == 2, over
+            assert over["position"] == [int(n) for n in target.split()], over
+        send("quit")
 
     with session() as send:
         send("track 256 2 2", "rejected")

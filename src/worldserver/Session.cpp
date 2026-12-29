@@ -51,9 +51,36 @@ struct Preview {
     Clock::time_point last{};
     std::optional<Vec3> goal{};
     Vec3 velocity{};
+    bool edgeHeld{};
 
     bool entered() const {
         return state.battle.population.participants.contains(id);
+    }
+
+    // Do not correct a client walking level into an unsupported terrain cut.
+    // A swept mesh spanning the cut still allows the step.
+    bool unsupportedDrop() const {
+        auto map = world.map();
+        if (!map || !goal) return false;
+        auto start = world.body(id);
+        auto p = start.feet;
+        constexpr double stepDown = .18; // local_navigation.STEP_DOWN
+        if (!start.grounded || start.velocity.z > 0 || goal->z < p.z-stepDown) return false;
+        auto const& terrain = map->terrain();
+        double dx = velocity.x/World::ticksPerSecond, dy = velocity.y/World::ticksPerSecond;
+        auto aim = terrain.clampXY({p.x+dx,p.y+dy,p.z});
+        double floor = terrain.height(aim.x,aim.y);
+        double stride = std::hypot(aim.x-p.x,aim.y-p.y);
+        if (stride <= 1e-7 || floor >= p.z) return false;
+        // The last centimetre can cross a grid boundary. Averaging that
+        // cliff over the whole stride can strand the body below its lip.
+        double probe = std::min(stride,.01);
+        auto behind = terrain.height(aim.x+(p.x-aim.x)*(probe/stride),
+                                     aim.y+(p.y-aim.y)*(probe/stride));
+        if (p.z-floor <= stride+1e-7 && behind-floor <= probe+1e-7) return false;
+        start.velocity = velocity;
+        auto next = map->advance(start);
+        return next.feet.z < p.z && (!next.grounded || next.feet.z <= floor+1e-7);
     }
 
     void steer() {
@@ -69,6 +96,8 @@ struct Preview {
                 velocity = {dx*scale,dy*scale,0};
             }
         }
+        edgeHeld = unsupportedDrop();
+        if (edgeHeld) velocity = {};
         if (world.map()) world.walk(id,velocity.x,velocity.y);
         else world.setVelocity(id,velocity.x,velocity.y,0);
     }
@@ -113,6 +142,7 @@ struct Preview {
             auto current = world.body(id).velocity;
             trades.cancel(id);
             world.walk(id,current.x,current.y,true);
+            edgeHeld = false;
         } else if (line.starts_with("track ")) {
             auto point = destination(line.substr(5),world.entity(id),world.map());
             if (!point) return false;
@@ -142,7 +172,8 @@ struct Preview {
         vector(out,{player.x,player.y,player.z});
         out << R"(,"velocity":)";
         vector(out,body.velocity);
-        out << R"(,"grounded":)" << body.grounded << R"(,"blocked":)" << body.blocked << R"(,"mobs":[)";
+        out << R"(,"grounded":)" << body.grounded << R"(,"blocked":)" << (body.blocked || edgeHeld)
+            << R"(,"edgeHeld":)" << edgeHeld << R"(,"mobs":[)";
         bool first = true;
         if (entered()) for (auto& [actor,brain] : state.battle.population.active) {
             auto& entity = world.entity(actor);
