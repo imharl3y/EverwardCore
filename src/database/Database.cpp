@@ -128,7 +128,7 @@ Database::Database(MySqlOptions opts, std::filesystem::path root)
 
 Database::~Database() = default;
 
-std::size_t Database::migrate() {
+std::size_t Database::migrate(bool allowUpgrade) {
     impl_->ready = false;
     impl_->loaded = false;
     auto& driver = *impl_->connection;
@@ -139,11 +139,13 @@ std::size_t Database::migrate() {
     std::unique_ptr<Transaction> sqliteUpgrade;
     if (!driver.mysql()) sqliteUpgrade = std::make_unique<Transaction>(driver);
     driver.verifyOwnership();
-    driver.exec(std::string("CREATE TABLE IF NOT EXISTS everward_migrations ("
+    if (allowUpgrade) driver.exec(std::string("CREATE TABLE IF NOT EXISTS everward_migrations ("
                             "version BIGINT PRIMARY KEY, filename VARCHAR(120) NOT NULL, "
                             "checksum VARCHAR(20) NOT NULL)") + (driver.mysql() ? " ENGINE=InnoDB" : ""));
     auto installed = driver.query("SELECT version, filename, checksum FROM everward_migrations ORDER BY version");
     if (installed.size() > files.size()) throw std::runtime_error("Database is newer than this build");
+    if (!allowUpgrade && installed.size() < files.size())
+        throw std::runtime_error("Migrate this world before starting a session");
     for (std::size_t i = 0; i < installed.size(); ++i) {
         if (installed[i] != Row{static_cast<Integer>(i + 1), files[i].name, files[i].checksum})
             throw std::runtime_error("Migration history mismatch at " + files[i].name);

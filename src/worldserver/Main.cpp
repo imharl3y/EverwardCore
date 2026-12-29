@@ -2,6 +2,7 @@
 #include "common/Logger.hpp"
 #include "common/OutputPath.hpp"
 #include "worldserver/Snapshot.hpp"
+#include "worldserver/Session.hpp"
 #include "worldserver/Characters.hpp"
 #include "worldserver/TradeCommands.hpp"
 #include "worldserver/QuestCommands.hpp"
@@ -34,6 +35,7 @@ void stop(int) { stopping = 1; }
 constexpr auto help = R"(EverwardCore worldserver 0.7
 worldserver [--config FILE] [--sql DIR] [--watch ID RADIUS] ACTION
   --migrate                        apply schema migrations
+  --session ID                     disposable local world over stdin/stdout (token first)
   --status                         read the saved tick and population
   --region RX RY                   list entities by integer region indices
   --nearby X Y Z RADIUS            list entities within a sphere in metres
@@ -381,6 +383,7 @@ int execute(int argc, char** argv) {
     if (i >= argc) throw std::invalid_argument("Missing action. See --help");
     std::string_view action(argv[i++]);
     auto count = argc - i;
+    bool serving = action == "--session";
     bool travel = action == "--walk" || action == "--jump";
     bool importing = action == "--import-snapshot" || action == "--import-characters";
     bool characterAction = Characters::arity(action) == count;
@@ -391,7 +394,7 @@ int execute(int argc, char** argv) {
         action != "--run-for" && action != "--run")
         throw std::invalid_argument("Use --watch with a simulation action");
     if (!(questing || trading || combatAction || characterAction || (count == 0 && (action == "--status" || action == "--migrate" || action == "--run")) ||
-          (count == 1 && (action == "--ticks" || importing ||
+          (count == 1 && (action == "--ticks" || importing || serving ||
                           action == "--despawn" || action == "--run-for" || action == "--body")) ||
           (count == 2 && (action == "--region" || action == "--height")) ||
           (count == 4 && (action == "--move" || action == "--nearby" || travel)) ||
@@ -399,6 +402,9 @@ int execute(int argc, char** argv) {
         throw std::invalid_argument("Unknown action or incorrect arguments. See --help");
 
     auto cfg = Config::load(config);
+    if (serving && (!cfg.quests || cfg.accounts.empty() || cfg.backend != "sqlite" ||
+                    !fs::is_regular_file(cfg.database)))
+        throw std::invalid_argument("Session requires an existing SQLite world with accounts and quests");
     std::shared_ptr<PhysicalMap> map;
     if (!cfg.terrain.empty()) map = std::make_shared<PhysicalMap>(cfg.terrain, cfg.scene);
     if (!map && (travel || action == "--height" || action == "--body"))
@@ -414,7 +420,7 @@ int execute(int argc, char** argv) {
     Logger logger(cfg.log);
     Monitor monitor{logger, std::move(observer)};
     auto db = open(cfg, sql);
-    auto applied = db->migrate();
+    auto applied = db->migrate(!serving);
     if (applied || action == "--migrate")
         logger.info("database.migrated", "backend=" + cfg.backend + " applied=" + std::to_string(applied));
     if (action == "--migrate") return 0;
@@ -430,7 +436,7 @@ int execute(int argc, char** argv) {
     if (!cfg.combat.empty()) {
         combat = std::make_unique<Combat>(world,state.profiles,state.battle,cfg.combat,
             [&](auto const& event,auto const& message) {
-                logger.info(event,"tick="+std::to_string(world.tick())+" "+message);
+                if (!serving) logger.info(event,"tick="+std::to_string(world.tick())+" "+message);
             },cfg.population);
         monitor.combat = combat.get();
     } else if (combatAction || state.battle != Battle{}) {
@@ -440,7 +446,7 @@ int execute(int argc, char** argv) {
     if (cfg.trades) {
         trades = std::make_unique<Trades>(world,state.profiles,state.battle,*combat,cfg.combat,
             [&](auto const& event, auto const& message) {
-                logger.info(event,"tick="+std::to_string(world.tick())+" "+message);
+                if (!serving) logger.info(event,"tick="+std::to_string(world.tick())+" "+message);
             });
         monitor.trades = trades.get();
     } else if (trading || !state.battle.work.catalog.empty()) {
@@ -452,6 +458,7 @@ int execute(int argc, char** argv) {
     } else if (questing || !state.battle.questCatalog.empty()) {
         throw std::invalid_argument("Enable quests in the world config");
     }
+    if (serving) return session(world,*combat,*trades,state,characters,number<CombatId>(argv[i]));
     if (combat && (travel || action == "--move" || action == "--velocity" || action == "--despawn"))
         combat->requireAlive(number<CombatId>(argv[i]));
     if (trades && (travel || action == "--move" || action == "--velocity"))
