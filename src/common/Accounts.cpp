@@ -14,6 +14,7 @@
 #endif
 
 #include <array>
+#include <chrono>
 #include <memory>
 #include <stdexcept>
 
@@ -80,6 +81,29 @@ Accounts::Accounts(std::filesystem::path const& path) {
 
 void Accounts::requireOwner(std::string const& owner) const {
     (void)binding(owner);
+}
+
+bool Accounts::leased(std::string_view sessionToken, std::string_view lease, int minimumRank) const {
+    if (!identifier(lease,256)) return false;
+    auto tokenHash = digest(sessionToken), leaseHash = digest(lease);
+    auto db = readOnly(path_);
+    auto query = prepare(db, R"sql(
+        SELECT g.expires_at FROM game_leases g JOIN tokens t ON g.token=t.hash AND g.account=t.account
+          JOIN account_policy p ON p.account=t.account
+        WHERE g.token=?1 AND g.lease=?2 AND typeof(g.expires_at) IN ('real','integer')
+          AND typeof(p.rank)='integer' AND p.rank BETWEEN ?3 AND 3 AND p.banned=0
+          AND (p.suspended_until IS NULL OR p.suspended_until<=unixepoch())
+          AND t.expires_at>unixepoch() LIMIT 2
+    )sql");
+    auto stmt = query.get();
+    require(sqlite3_bind_blob(stmt,1,tokenHash.data(),32,SQLITE_TRANSIENT)==SQLITE_OK &&
+            sqlite3_bind_blob(stmt,2,leaseHash.data(),32,SQLITE_TRANSIENT)==SQLITE_OK &&
+            sqlite3_bind_int(stmt,3,minimumRank)==SQLITE_OK);
+    auto result = sqlite3_step(stmt);
+    if (result == SQLITE_DONE) return false;
+    require(result == SQLITE_ROW);
+    auto now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    return sqlite3_column_double(stmt,0)>now && sqlite3_step(stmt)==SQLITE_DONE;
 }
 
 std::string Accounts::binding(std::string const& owner) const {

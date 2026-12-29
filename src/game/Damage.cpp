@@ -412,10 +412,14 @@ double Damage::criticalChance(Item const& item, Character const& c, Levels const
     return std::min(1., rules_->weapons.at(weapon(item)).chance + rules_->bonus(levels.effective(c), &Effects::chance));
 }
 
+double Damage::baseHealth(int level, int constitution) const {
+    double rank = level - 1.0;
+    return baseHealth() + 1.75 * rank * rank + rules_->health.at(constitution-5);
+}
+
 int Damage::maxHealth(Character const& c, Levels const& levels) const {
     auto stats = levels.effective(c);
-    double rank = levels.level(c) - 1;
-    double base = baseHealth() + 1.75 * rank * rank + rules_->health.at(stats[0]-5);
+    double base = baseHealth(levels.level(c),stats[0]);
     double multiplier = 1 + rules_->bonus(stats,&Effects::health) + rules_->gearHealth(c);
     // Percent bonuses are truncated to ten-thousandths before applying them.
     return points(base * std::floor(multiplier * 10000 + 1e-6) / 10000);

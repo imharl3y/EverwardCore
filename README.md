@@ -4,7 +4,7 @@ EverwardCore is a standalone C++23 simulation. The C++ process listens on no net
 
 For a fresh clone, start with [Build from source](#build-from-source) or [Docker](#docker). The Windows launcher is included. Executables and private world data stay local.
 
-For an existing local host checkout, [Play-EverwardCore.bat](Play-EverwardCore.bat) opens an isolated [client movement preview](docs/client-world.md). The normal launcher continues to use the saved Python world.
+For an existing local host checkout, [Play-EverwardCore.bat](Play-EverwardCore.bat) opens an isolated [client movement preview](docs/client-world.md). C++ now serves the world queue directly. Python still handles startup, sign-in and the original client's network transport. The normal launcher continues to use the saved Python world.
 
 ## Try the Windows build
 

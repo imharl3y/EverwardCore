@@ -34,6 +34,7 @@ public:
     std::uint32_t pool(CombatId, int slot) const;
     Mastery const& mastery() const { return mastery_; }
     Damage const& damage() const { return damage_; }
+    Levels const& levels() const { return levels_; }
     std::size_t abilityCount() const { return abilities_.size(); }
 
 private:

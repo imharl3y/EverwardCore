@@ -12,6 +12,7 @@ class Accounts {
 public:
     explicit Accounts(std::filesystem::path const& path);
     [[nodiscard]] std::string authenticate(std::string_view sessionToken, bool requireAdmin = false) const;
+    [[nodiscard]] bool leased(std::string_view sessionToken, std::string_view lease, int minimumRank=0) const;
 
     // Import checks identity only. A ban must not release someone's characters.
     void requireOwner(std::string const& owner) const;

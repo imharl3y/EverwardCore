@@ -36,6 +36,7 @@ constexpr auto help = R"(EverwardCore worldserver 0.7
 worldserver [--config FILE] [--sql DIR] [--watch ID RADIUS] ACTION
   --migrate                        apply schema migrations
   --session ID                     disposable local world over stdin/stdout (token first)
+  --gateway ID QUEUE               serve the private launcher queue directly (token on stdin)
   --status                         read the saved tick and population
   --region RX RY                   list entities by integer region indices
   --nearby X Y Z RADIUS            list entities within a sphere in metres
@@ -383,7 +384,8 @@ int execute(int argc, char** argv) {
     if (i >= argc) throw std::invalid_argument("Missing action. See --help");
     std::string_view action(argv[i++]);
     auto count = argc - i;
-    bool serving = action == "--session";
+    bool gateway = action == "--gateway";
+    bool serving = gateway || action == "--session";
     bool travel = action == "--walk" || action == "--jump";
     bool importing = action == "--import-snapshot" || action == "--import-characters";
     bool characterAction = Characters::arity(action) == count;
@@ -394,9 +396,9 @@ int execute(int argc, char** argv) {
         action != "--run-for" && action != "--run")
         throw std::invalid_argument("Use --watch with a simulation action");
     if (!(questing || trading || combatAction || characterAction || (count == 0 && (action == "--status" || action == "--migrate" || action == "--run")) ||
-          (count == 1 && (action == "--ticks" || importing || serving ||
+          (count == 1 && (action == "--ticks" || importing || action == "--session" ||
                           action == "--despawn" || action == "--run-for" || action == "--body")) ||
-          (count == 2 && (action == "--region" || action == "--height")) ||
+          (count == 2 && (gateway || action == "--region" || action == "--height")) ||
           (count == 4 && (action == "--move" || action == "--nearby" || travel)) ||
           (count == 5 && (action == "--spawn" || action == "--velocity"))))
         throw std::invalid_argument("Unknown action or incorrect arguments. See --help");
@@ -458,7 +460,8 @@ int execute(int argc, char** argv) {
     } else if (questing || !state.battle.questCatalog.empty()) {
         throw std::invalid_argument("Enable quests in the world config");
     }
-    if (serving) return session(world,*combat,*trades,state,characters,number<CombatId>(argv[i]));
+    if (serving) return session(world,*combat,*trades,state,characters,number<CombatId>(argv[i]),
+                                gateway ? fs::canonical(argv[i+1]) : fs::path{});
     if (combat && (travel || action == "--move" || action == "--velocity" || action == "--despawn"))
         combat->requireAlive(number<CombatId>(argv[i]));
     if (trades && (travel || action == "--move" || action == "--velocity"))

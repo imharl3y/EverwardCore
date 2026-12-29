@@ -14,12 +14,13 @@ CORE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(CORE / "tools"), str(CORE / "tests")]
 import journal
 import physics
-from client_world import Accounts, LocalWorld, configuration, preview
+from client_world import Accounts, configuration, preview
+from server.local_world import LocalWorld
 from server.world.standalone import StandaloneBridge, standalone_characters
 from server.game_access import LEASE_ENV
 
 
-def test(exe, root):
+def test(exe, root, legacy):
     journal.fixtures(root)
     physics.fixtures(root)
     levels = root / "levels.json"
@@ -47,7 +48,8 @@ def test(exe, root):
     with closing(sqlite3.connect(settings["database"])) as db, db:
         db.execute("UPDATE everward_characters SET character_uuid=? WHERE entity_id=?", (char.uuid, cid))
     before = {p: p.read_bytes() for p in (source, settings["database"])}
-    with patch.dict("os.environ", {LEASE_ENV: lease}), preview(exe, settings, source, token, char.name) as (queue, service):
+    with patch.dict("os.environ", {LEASE_ENV: lease}), preview(
+            exe, settings, source, token, char.name, legacy=legacy) as (queue, service):
         assert queue != source and queue.parent == root
         world_id, rows = standalone_characters(queue, owner, with_creation=True, with_company=True)
         assert world_id == wid and rows[0]["uuid"] == char.uuid
@@ -59,7 +61,11 @@ def test(exe, root):
             while not condition():
                 assert time.monotonic() < end, bridge.error or "application bridge timed out"
                 assert not bridge.error, bridge.error
-                service.poll()
+                if legacy:
+                    service.poll()
+                else:
+                    service.check()
+                    time.sleep(.005)
 
         bridge.begin()
         try:
@@ -72,11 +78,12 @@ def test(exe, root):
             bridge.report((255, 2, 2))
             until(lambda: bridge.position[0] > 254.5)
             assert bridge.view["tick"] > initial and bridge.tracks > 0
-            assert service.moves and service.views >= 2
         finally:
             bridge.close(wait=0)
             until(lambda: not bridge.running)
-        assert not service.activation
+        if legacy:
+            assert not service.activation
+    assert service.moves and service.views >= 2
     accounts.release(lease)
     accounts.logout(token)
     assert not list(root.glob("everward-*"))
@@ -85,5 +92,6 @@ def test(exe, root):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as tmp:
-        test(Path(sys.argv[1]).resolve(), Path(tmp))
+    for legacy in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            test(Path(sys.argv[1]).resolve(), Path(tmp), legacy)

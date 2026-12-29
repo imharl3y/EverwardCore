@@ -131,6 +131,16 @@ def test(exe, sql, root):
 
     with session() as send:
         send("enter")
+        for _ in range(24):
+            state_at = send("track 254 7 2")
+            if state_at["position"]==[254,7,2]:
+                break
+            time.sleep(.05)
+        assert state_at["grounded"] and not state_at["edgeHeld"] and state_at["position"]==[254,7,2]
+        send("quit")
+
+    with session() as send:
+        send("enter")
         for target in ("256 2 2", "256 7 2"):
             send("track " + target)
             for _ in range(9):
@@ -159,9 +169,9 @@ def test(exe, sql, root):
         moved = send("view")
         assert moved["tick"] > start["tick"] and 254 < moved["position"][0] < 258
         assert moved["velocity"][0] > 0
-        for _ in range(6):
-            time.sleep(.12)
-            at_wall = send("view")
+        for _ in range(15):
+            time.sleep(.05)
+            at_wall = send("track 260 2 2")
         assert 257.5 < at_wall["position"][0] < 258 and at_wall["blocked"], at_wall
         stopped = send("stop")
         time.sleep(.08)

@@ -48,7 +48,7 @@ elseif(EVERWARD_MYSQL_TESTS)
 endif()
 
 add_executable(worldserver src/worldserver/Main.cpp src/worldserver/Snapshot.cpp src/worldserver/Characters.cpp
-               src/worldserver/Session.cpp
+               src/worldserver/Session.cpp src/worldserver/Gateway.cpp src/worldserver/PreviewTravel.cpp
                src/worldserver/TradeCommands.cpp src/worldserver/QuestCommands.cpp src/worldserver/QuestImport.cpp)
 target_link_libraries(worldserver PRIVATE everward_database everward_common)
 install(TARGETS worldserver RUNTIME DESTINATION bin)
@@ -58,6 +58,10 @@ if(WIN32)
   install(FILES Start-EverwardCore.bat DESTINATION .)
 endif()
 if(BUILD_TESTING)
+  add_executable(preview_travel_tests tests/preview_travel_tests.cpp src/worldserver/PreviewTravel.cpp)
+  target_include_directories(preview_travel_tests PRIVATE src)
+  target_link_libraries(preview_travel_tests PRIVATE everward_sqlite)
+  add_test(NAME preview_travel COMMAND preview_travel_tests)
   set(game_suites terrain collision scene movement levels inventory damage mastery abilities navigation population loot
       gathering crafting storage fishing tradeskills quests dialogue)
   foreach(suite common world database accounts ${game_suites})
@@ -104,4 +108,7 @@ if(BUILD_TESTING)
   add_test(NAME native_session COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_session.py"
            "$<TARGET_FILE:worldserver>" "${CMAKE_CURRENT_SOURCE_DIR}/sql")
   set_tests_properties(native_session PROPERTIES TIMEOUT 90)
+  add_test(NAME native_gateway COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_gateway.py"
+           "$<TARGET_FILE:worldserver>" "${CMAKE_CURRENT_SOURCE_DIR}/sql")
+  set_tests_properties(native_gateway PROPERTIES TIMEOUT 90)
 endif()

@@ -92,12 +92,15 @@ Storage::Storage(std::filesystem::path const& dir) : equipment_(dir / "equipment
     parser.query(doc,R"(
         SELECT json_extract(value,'$.key'),json_extract(value,'$.name'),
            type='object' AND json_type(value,'$.sheds')='array'
-           AND NOT EXISTS (SELECT key FROM json_each(s.value) GROUP BY key HAVING count(*)>1)
+           AND NOT EXISTS (SELECT key FROM json_each(s.value) GROUP BY key HAVING count(*)>1),
+           json_extract(value,'$.x'),json_extract(value,'$.y'),json_extract(value,'$.z')
         FROM json_each(?1,'$.settlements') s
     )", [&](Row r){
         auto key = r.text(0);
         require(r.valid(2) && key.size()==32 && key.find_first_not_of("0123456789abcdef")==key.npos &&
                 names_.emplace(key,r.text(1)).second,"Invalid or duplicate settlement");
+        if (sqlite3_column_type(r.stmt,3)!=SQLITE_NULL)
+            markers_.emplace(key,Vec3{r.coordinate(3),r.coordinate(4),r.coordinate(5)});
     });
     parser.query(doc,R"(
         SELECT json_extract(s.value,'$.key'),json_extract(p.value,'$[0]'),json_extract(p.value,'$[1]'),

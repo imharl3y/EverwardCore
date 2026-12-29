@@ -1,5 +1,7 @@
 #include "worldserver/Session.hpp"
+#include "worldserver/Gateway.hpp"
 
+#include "game/Navigation.hpp"
 #include "game/Trades.hpp"
 #include "worldserver/Characters.hpp"
 
@@ -19,8 +21,8 @@ namespace everward {
 namespace {
 using Clock = std::chrono::steady_clock;
 
-// Local preview limits. A destination directs horizontal input, never a
-// position assignment. Height, ground contact and gravity belong to the map.
+// Local preview limits. A destination directs horizontal input. Only the
+// controller may choose a supported height, including during reconciliation.
 constexpr double speedLimit = 8.0;
 constexpr double maxHorizontal = 32.0, maxVertical = 16.0;
 
@@ -42,6 +44,33 @@ void vector(std::ostream& out, Vec3 v) {
     out << '[' << v.x << ',' << v.y << ',' << v.z << ']';
 }
 
+// Probe a short terrain cut with the same full-size swept body as walking.
+// These intermediate points test clearance only, never support a player.
+// A wall, ceiling, intervening ridge or drop deeper than a storey fails closed.
+bool openCut(PhysicalMap const& map, Vec3 start, Vec3 end, double distance) {
+    constexpr double hz = World::ticksPerSecond;
+    double steps = std::ceil(8*distance/std::min(1.,map.terrain().spacing()));
+    if (steps>512 || !map.clear(start,end)) return false;
+    auto previous = start;
+    double depth = 0;
+    for (int i=1; i<=steps; ++i) {
+        double t = i/steps;
+        Vec3 next{std::lerp(start.x,end.x,t),std::lerp(start.y,end.y,t),std::lerp(start.z,end.z,t)};
+        double floor = map.terrain().height(next.x,next.y);
+        if (floor>next.z+.18 || next.z-floor>4) return false;
+        depth = std::max(depth,next.z-floor);
+        next.z = std::max(next.z,floor);
+        // Counter one substep of gravity to sweep along the chord. Reject
+        // slides and contact adjustments rather than accepting a detour.
+        Vec3 motion{(next.x-previous.x)*hz,(next.y-previous.y)*hz,(next.z-previous.z)*hz+9.81/hz};
+        auto probe = map.advance({previous,motion,false});
+        if (probe.blocked || probe.ceiling ||
+            std::hypot(probe.feet.x-next.x,probe.feet.y-next.y,probe.feet.z-next.z)>1e-6) return false;
+        previous = next;
+    }
+    return depth>.3;
+}
+
 struct Preview {
     World& world;
     Combat& combat;
@@ -52,6 +81,7 @@ struct Preview {
     std::optional<Vec3> goal{};
     Vec3 velocity{};
     bool edgeHeld{};
+    std::uint64_t edgeSince{}, lastTrack{};
 
     bool entered() const {
         return state.battle.population.participants.contains(id);
@@ -65,8 +95,11 @@ struct Preview {
         auto start = world.body(id);
         auto p = start.feet;
         constexpr double stepDown = .18; // local_navigation.STEP_DOWN
-        if (!start.grounded || start.velocity.z > 0 || goal->z < p.z-stepDown) return false;
+        if (!start.grounded || start.velocity.z > 0) return false;
         auto const& terrain = map->terrain();
+        // Camera-derived height can drift below the lip while the deck is
+        // missing. Only release toward a lower destination near real support.
+        if (goal->z < p.z-stepDown && goal->z <= terrain.height(goal->x,goal->y)+stepDown) return false;
         double dx = velocity.x/World::ticksPerSecond, dy = velocity.y/World::ticksPerSecond;
         auto aim = terrain.clampXY({p.x+dx,p.y+dy,p.z});
         double floor = terrain.height(aim.x,aim.y);
@@ -96,10 +129,37 @@ struct Preview {
                 velocity = {dx*scale,dy*scale,0};
             }
         }
-        edgeHeld = unsupportedDrop();
+        bool hold = unsupportedDrop();
+        if (hold && !edgeHeld) edgeSince = world.tick();
+        edgeHeld = hold;
         if (edgeHeld) velocity = {};
         if (world.map()) world.walk(id,velocity.x,velocity.y);
         else world.setVelocity(id,velocity.x,velocity.y,0);
+    }
+
+    // Like local_runtime.track, retry after half a second on a fresh report.
+    // Limit recovery to genuinely separated, nearly level banks. Never
+    // extend the walking surface, skip a wall, or use a client-supplied Z.
+    void reconcile() {
+        auto tick = world.tick();
+        if (tick-lastTrack > World::ticksPerSecond/3) edgeSince=tick;
+        lastTrack=tick;
+        if (!edgeHeld || !goal || tick-edgeSince < World::ticksPerSecond/2) return;
+        auto start = world.body(id).feet;
+        double gap = std::hypot(goal->x-start.x,goal->y-start.y);
+        if (gap<=1.5 || gap>16 || gap*World::ticksPerSecond > speedLimit*static_cast<double>(tick-edgeSince)) return;
+        auto map = world.map();
+        auto landing = Navigation(map).stand({goal->x,goal->y,start.z});
+        if (!landing || std::abs(landing->z-start.z)>.5 || std::abs(goal->z-landing->z)>.75) return;
+        try {
+            if (!openCut(*map,start,*landing,gap)) return;
+            world.move(id,landing->x,landing->y,landing->z);
+        } catch (std::invalid_argument const&) {
+            return; // Solid geometry overlaps a clearance probe.
+        }
+        goal.reset();
+        steer();
+        combat.encounters().refresh();
     }
 
     void advance() {
@@ -149,8 +209,40 @@ struct Preview {
             trades.cancel(id);
             goal = point;
             steer();
+            reconcile();
         } else return false;
         return true;
+    }
+
+    std::string clientView(Presentation const& display) const {
+        auto& player = world.entity(id);
+        auto& vitals = state.battle.players.at(id);
+        auto const& body = world.body(id);
+        std::ostringstream out;
+        out.imbue(std::locale::classic());
+        out << std::setprecision(std::numeric_limits<double>::max_digits10) << std::boolalpha
+            << '{' << display.fields << R"(,"world_id":)" << std::quoted(display.worldId)
+            << R"(,"character_id":)" << id << R"(,"character":)" << std::quoted(player.name)
+            << R"(,"tick":)" << world.tick() << R"(,"position":)";
+        vector(out,body.feet);
+        out << R"(,"gm_warp":)" << display.warps;
+        out << R"(,"motion":{"water":"dry","velocity":)";
+        vector(out,body.velocity);
+        out << R"(,"grounded":)" << body.grounded << R"(,"edgeHeld":)" << edgeHeld
+            << R"(},"route":[],"players":[],"gathering":null,"drops":[],"resources":[])"
+            << R"(,"combat":{"health":)" << vitals.health << R"(,"max_health":)" << combat.maximum(id)
+            << R"(,"alive":)" << (vitals.health>0) << R"(,"level":)" << combat.level(id)
+            << R"(,"mana":{"cur":)" << vitals.mana << R"(,"max":100,"wait":0,"rate":)" << 2.0/World::ticksPerSecond
+            << R"(},"respawn_tick":)" << vitals.respawn << R"(,"heal_tick":)" << vitals.healAt
+            << R"(,"cooldown":)" << vitals.attackReady << R"(,"kills":)" << vitals.kills
+            << R"(,"deaths":)" << vitals.deaths << R"(,"tick":)" << world.tick()
+            << R"(,"weapon_slot":)" << display.hand << R"(,"reach":)" << display.reach
+            << R"(,"target":null,"last_hit":null,"last_strike":null,"orders":[],"position":)";
+        vector(out,body.feet);
+        out << R"(},"mobs":[)";
+        population(out,true);
+        out << "]}";
+        return out.str();
     }
 
     std::string snapshot(std::string_view event) const {
@@ -174,6 +266,12 @@ struct Preview {
         vector(out,body.velocity);
         out << R"(,"grounded":)" << body.grounded << R"(,"blocked":)" << (body.blocked || edgeHeld)
             << R"(,"edgeHeld":)" << edgeHeld << R"(,"mobs":[)";
+        population(out,false);
+        out << "]}";
+        return out.str();
+    }
+
+    void population(std::ostream& out, bool client) const {
         bool first = true;
         if (entered()) for (auto& [actor,brain] : state.battle.population.active) {
             auto& entity = world.entity(actor);
@@ -190,8 +288,20 @@ struct Preview {
                 respawn = enemy.respawn;
                 cooldown = enemy.attackReady;
             }
-            out << R"({"id":)" << actor-spawnBase << R"(,"base":)" << std::quoted(entity.name)
-                << R"(,"level":)" << level << R"(,"position":)";
+            out << R"({"id":)" << actor-spawnBase;
+            if (client) {
+                bool civilian = brain.mode==Intent::civilian;
+                out << R"(,"archetype":)" << std::quoted(entity.name) << R"(,"name":)" << std::quoted(entity.name)
+                    << (civilian ? R"(,"kind":"npc","behavior":"stand","level":null,"damage":null,"health":null,"max_health":null)"
+                                 : R"(,"kind":"creature","behavior":"","damage":0)")
+                    << R"(,"hostile":false,"type":"","attacks":0,"index":)" << brain.waypoint
+                    << R"(,"blocked":0,"route":[],"velocity":[0,0,0])";
+                if (!civilian) out << R"(,"level":)" << level << R"(,"health":)" << health << R"(,"max_health":)" << maximum;
+            } else {
+                out << R"(,"base":)" << std::quoted(entity.name) << R"(,"level":)" << level
+                    << R"(,"health":)" << health << R"(,"maximum":)" << maximum;
+            }
+            out << R"(,"position":)";
             vector(out,{entity.x,entity.y,entity.z});
             out << R"(,"home":)";
             vector(out,brain.home);
@@ -199,19 +309,17 @@ struct Preview {
             if (target) out << target;
             else out << "null";
             out << R"(,"respawn":)" << respawn << R"(,"cooldown":)" << cooldown;
-            out << R"(,"health":)" << health << R"(,"maximum":)" << maximum
-                << R"(,"mode":")" << Encounters::modeName(brain.mode)
+            out << R"(,"mode":")" << Encounters::modeName(brain.mode)
                 << R"(","yaw":)" << brain.yaw << '}';
         }
-        out << "]}";
-        return out.str();
     }
 };
 
 constexpr auto rejected = R"({"event":"rejected"})";
 } // namespace
 
-int session(World& world, Combat& combat, Trades& trades, Checkpoint& state, Characters& auth, CombatId id) {
+int session(World& world, Combat& combat, Trades& trades, Checkpoint& state, Characters& auth, CombatId id,
+            std::filesystem::path const& queue) {
     try {
         auth.requirePlayer(id);
         if (!state.battle.population.participants.empty()) {
@@ -219,6 +327,13 @@ int session(World& world, Combat& combat, Trades& trades, Checkpoint& state, Cha
             return 1;
         }
         Preview preview{world,combat,trades,state,id};
+        if (!queue.empty()) {
+            if (!world.map()) throw std::runtime_error("Gateway requires terrain");
+            Gateway gateway{auth,world,combat,trades,state,id,
+                [&](std::string_view line){return preview.command(line);},
+                [&](Presentation const& display){return preview.clientView(display);}};
+            return gateway.run(queue,preview.snapshot("ready"));
+        }
         std::cout << preview.snapshot("ready") << std::endl;
         while (std::cout) {
             // Bound input without ever treating embedded NULs as terminators.

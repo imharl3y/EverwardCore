@@ -3,6 +3,7 @@
 #include "game/Character.hpp"
 
 #include <filesystem>
+#include <optional>
 #include <vector>
 
 namespace everward {
@@ -18,6 +19,11 @@ public:
     void validate(Character const&) const;
     [[nodiscard]] int level(Character const&) const; // one-based
     [[nodiscard]] int unspent(Character const&) const;
+    [[nodiscard]] std::optional<std::int64_t> nextExperience(Character const& c) const {
+        auto next = static_cast<std::size_t>(level(c));
+        if (next == ranks_.size()) return std::nullopt;
+        return ranks_.at(next).xp;
+    }
     [[nodiscard]] std::int64_t respecCost(Character const&) const;
     // Attribute order: constitution, focus, strength, dexterity, intelligence.
     [[nodiscard]] std::array<int, 5> effective(Character const&) const;

@@ -21,6 +21,7 @@ public:
     explicit Storage(std::filesystem::path const& dir);
     [[nodiscard]] std::vector<Shed> nearby(Vec3 p, double radius = reach) const;
     [[nodiscard]] std::string const& name(std::string const& key) const;
+    [[nodiscard]] std::map<std::string, Vec3> const& markers() const { return markers_; }
     void read(Character&, std::string const& storageJson) const;
     void validate(Character const&) const;
     void deposit(Character&, Vec3 p, std::string const& key, int slot, int count,
@@ -30,6 +31,7 @@ public:
 
 private:
     std::map<std::string, std::string> names_;
+    std::map<std::string, Vec3> markers_;
     std::vector<Shed> sheds_;
     EquipmentRules equipment_;
     void move(Character&, Vec3, std::string const&, int, int, std::string const&, bool) const;

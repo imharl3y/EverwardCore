@@ -1,6 +1,7 @@
 #pragma once
 
 #include "game/Battle.hpp"
+#include <filesystem>
 
 namespace everward {
 class World;
@@ -11,6 +12,6 @@ struct Checkpoint;
 
 // A single inherited pipe serves a single authenticated character. The
 // caller owns the isolated world and must discard it when this returns.
-int session(World&, Combat&, Trades&, Checkpoint&, Characters&, CombatId);
+int session(World&, Combat&, Trades&, Checkpoint&, Characters&, CombatId, std::filesystem::path const&);
 
 } // namespace everward

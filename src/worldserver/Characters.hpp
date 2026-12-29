@@ -24,6 +24,9 @@ public:
     void requirePlayer(std::int64_t id);
     void requireAdmin() { login(true); }
     void recheck() const;
+    [[nodiscard]] bool leased(std::string_view lease, int minimumRank=0) const {
+        return accounts_ && !owner_.empty() && accounts_->leased(token_,lease,minimumRank);
+    }
     void filter(std::vector<Entity>& rows);
     void available(std::string_view name, World const& world) const;
     // False for a read-only command, true if the caller must save.

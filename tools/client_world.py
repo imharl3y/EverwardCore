@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import warnings
 
 CORE = Path(__file__).resolve().parents[1]
@@ -16,10 +17,7 @@ HOST = CORE.parent
 sys.path[:0] = [str(CORE / "tools"), str(HOST)]
 
 from server.accounts import Accounts, Refused
-from server.local_levels import Levels
-from server.local_service import _service_note
-from server.local_world import LocalWorld
-from session_service import Service, native_session
+from native_gateway import Gateway, gateway
 
 
 def configuration(path):
@@ -75,7 +73,7 @@ def scratch(settings, profile):
                 Path(filename + suffix).unlink(missing_ok=True)
 
 
-def match(db, world, owner, name):
+def match(db, owner, name):
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as native:
         rows = native.execute("SELECT id, character_uuid, name FROM everward_characters "
                               "JOIN everward_entities ON id=entity_id WHERE owner_key=? AND name=? COLLATE NOCASE",
@@ -83,30 +81,45 @@ def match(db, world, owner, name):
     if len(rows) != 1:
         raise ValueError("Character unavailable for this account in the native world")
     cid, uid, canonical = rows[0]
-    character = world.select(owner, cid)
-    if character is None or (character.uuid, character.name) != (uid, canonical):
-        raise ValueError("Profile source does not match this character's original import")
-    return character
+    return SimpleNamespace(id=cid, uuid=uid, name=canonical)
 
 
 @contextmanager
-def preview(executable, settings, profile, token, name):
-    with scratch(settings, profile) as (config, db, queue), LocalWorld(queue) as world:
-        owner = world.accounts and world.accounts.owner_of(token)
+def preview(executable, settings, profile, token, name, *, legacy=False):
+    with scratch(settings, profile) as (config, db, queue):
+        owner = Accounts(queue).owner_of(token)
         if not owner:
             raise ValueError("Login required")
-        character = match(db, world, owner, name)
+        identity = match(db, owner, name)
         command = [executable, "--config", config, "--sql", CORE / "sql"]
+        if not legacy:
+            with gateway(command, queue, identity, token) as service:
+                yield queue, service
+            return
+        with legacy_service(command, queue, identity, token, owner, settings) as service:
+            yield queue, service
+
+
+@contextmanager
+def legacy_service(command, queue, identity, token, owner, settings):
+    from server.local_service import _service_note
+    from server.local_world import LocalWorld
+    with LocalWorld(queue) as world:
+        character = world.select(owner, identity.id)
+        if character is None or (character.uuid, character.name) != (identity.uuid, identity.name):
+            raise ValueError("Profile source does not match this character's original import")
+        from session_service import Service, native_session
+        from server.local_levels import Levels
+        rules = Levels(json.loads(settings["levels"].read_text(encoding="utf-8")))
+        progress = rules.view(character)
+        reach = json.loads((settings["combat"] / "combat.json").read_text(encoding="utf-8"))["reach"]
         with native_session(command, token, character) as (request, ready):
-            rules = Levels(json.loads(settings["levels"].read_text(encoding="utf-8")))
-            progress = rules.view(character)
             if progress["level"] + 1 != ready["level"]:
                 raise ValueError("Character level differs from the original import")
-            reach = json.loads((settings["combat"] / "combat.json").read_text(encoding="utf-8"))["reach"]
             service = Service(world, owner, character, request, progress, reach)
             print(f"EverwardCore ready for {ready['name']} at tick {ready['tick']}. Waiting for entry.", flush=True)
             with _service_note(queue, world.id):
-                yield queue, service
+                yield service
 
 
 def run_gateway(queue, service, token):
@@ -118,8 +131,17 @@ def run_gateway(queue, service, token):
     env.pop("NW_GAME_LEASE", None)
     with subprocess.Popen(command, cwd=HOST, env=env) as gateway:
         try:
-            while gateway.poll() is None:
-                service.poll()
+            if isinstance(service, Gateway):
+                while gateway.poll() is None:
+                    service.check()
+                    try:
+                        gateway.wait(timeout=.5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                service.finish()
+            else:
+                while gateway.poll() is None:
+                    service.poll()
         finally:
             if gateway.poll() is None:
                 print("Preview ended. Close the test client to finish launcher cleanup.", flush=True)
@@ -137,6 +159,7 @@ def main():
     parser.add_argument("--profile-source", type=Path, default=CORE / "var/client-profile.sqlite")
     parser.add_argument("--executable", type=Path, default=CORE / "build-win/Release/worldserver.exe")
     parser.add_argument("--character")
+    parser.add_argument("--legacy-bridge", action="store_true", help="use the previous Python queue adapter")
     parser.add_argument("--check", action="store_true", help="verify the signed-in native session without opening a game")
     args = parser.parse_args()
     settings = configuration(args.config.resolve(strict=True))
@@ -154,7 +177,7 @@ def main():
         warnings.simplefilter("error", getpass.GetPassWarning)
         _, token = accounts.login(login, getpass.getpass("Password: "))
     try:
-        with preview(executable, settings, profile, token, name) as (queue, service):
+        with preview(executable, settings, profile, token, name, legacy=args.legacy_bridge) as (queue, service):
             if args.check:
                 print("Native authorization and profile match passed. No client started.")
                 return 0
