@@ -3,6 +3,7 @@
 #include "common/OutputPath.hpp"
 #include "worldserver/Snapshot.hpp"
 #include "worldserver/Characters.hpp"
+#include "worldserver/TradeCommands.hpp"
 #include "game/Interest.hpp"
 #include "game/Combat.hpp"
 
@@ -29,7 +30,7 @@ namespace fs = std::filesystem;
 volatile std::sig_atomic_t stopping = 0;
 void stop(int) { stopping = 1; }
 
-constexpr auto help = R"(EverwardCore worldserver 0.5
+constexpr auto help = R"(EverwardCore worldserver 0.6
 worldserver [--config FILE] [--sql DIR] [--watch ID RADIUS] ACTION
   --migrate                        apply schema migrations
   --status                         read the saved tick and population
@@ -65,6 +66,22 @@ Population actions require population=on and ownership of the character.
   --population ID                  show nearby active actors and their behavior
   --loot ID                        list personal drops, contents and expiry ticks
   --pickup ID BAG                  collect a nearby personal bag
+Trade actions require trades=on and ownership. Enter before gathering or fishing.
+  --trades ID                      list skill ranks and XP
+  --resources ID RADIUS            list resources, tool slots and ready ticks
+  --gather ID NODE                 start gathering or skinning
+  --waters ID                      find ordinary water with an equipped pole
+  --fish ID X Y                    start an unbaited cast
+  --activity ID                    inspect a timed job
+  --cancel ID                      release a job without rewards
+  --stations ID RADIUS             list stations by type and tier
+  --recipes ID STATION             list compatible recipes
+  --recipe ID RECIPE               list ingredients and alternatives
+  --craft ID STATION RECIPE COUNT [CHOICES...]   craft or refine locally
+  --sheds ID RADIUS                find nearby settlement keys
+  --storage ID KEY                 inspect stored stacks
+  --deposit ID KEY SLOT COUNT UUID transfer from bag to a local shed
+  --withdraw ID KEY SLOT COUNT UUID transfer from a local shed to bag
 Simulation actions require ownership for protected character IDs.
   --spawn ID NAME X Y Z            add an entity and checkpoint
   --move ID X Y Z                  teleport to a valid placement and checkpoint
@@ -124,7 +141,11 @@ struct Monitor {
     Logger& logger;
     std::optional<Interest> watch;
     Combat* combat{};
-    void step() const { if (combat) combat->tick(); }
+    Trades* trades{};
+    void step() const {
+        if (combat) combat->tick();
+        if (trades) trades->tick();
+    }
     void poll(World const& w) {
         if (!watch) return;
         auto events = watch->poll(w);
@@ -239,6 +260,9 @@ bool fight(Combat& combat, Characters& auth, Checkpoint& state, World const& wor
         return false;
     }
     auth.requirePlayer(id);
+    if (action == "--leave") state.battle.work.jobs.erase(id);
+    if (state.battle.work.jobs.contains(id) && (action == "--pickup" || action == "--attack" || action == "--cast"))
+        throw std::invalid_argument("Finish or cancel the active job first");
     if (action == "--enter" || action == "--leave" || action == "--pickup") {
         auto& sim = combat.encounters();
         if (action == "--enter") sim.enter(id);
@@ -350,10 +374,11 @@ int execute(int argc, char** argv) {
     bool importing = action == "--import-snapshot" || action == "--import-characters";
     bool characterAction = Characters::arity(action) == count;
     bool combatAction = combatArity(action) == count;
+    bool trading = tradeAction(action,count);
     if (observer && !travel && action != "--velocity" && action != "--ticks" &&
         action != "--run-for" && action != "--run")
         throw std::invalid_argument("Use --watch with a simulation action");
-    if (!(combatAction || characterAction || (count == 0 && (action == "--status" || action == "--migrate" || action == "--run")) ||
+    if (!(trading || combatAction || characterAction || (count == 0 && (action == "--status" || action == "--migrate" || action == "--run")) ||
           (count == 1 && (action == "--ticks" || importing ||
                           action == "--despawn" || action == "--run-for" || action == "--body")) ||
           (count == 2 && (action == "--region" || action == "--height")) ||
@@ -399,8 +424,20 @@ int execute(int argc, char** argv) {
     } else if (combatAction || state.battle != Battle{}) {
         throw std::invalid_argument("Set combat to the combat rules directory");
     }
+    std::unique_ptr<Trades> trades;
+    if (cfg.trades) {
+        trades = std::make_unique<Trades>(world,state.profiles,state.battle,*combat,cfg.combat,
+            [&](auto const& event, auto const& message) {
+                logger.info(event,"tick="+std::to_string(world.tick())+" "+message);
+            });
+        monitor.trades = trades.get();
+    } else if (trading || !state.battle.work.catalog.empty()) {
+        throw std::invalid_argument("Enable trades in the world config");
+    }
     if (combat && (travel || action == "--move" || action == "--velocity" || action == "--despawn"))
         combat->requireAlive(number<CombatId>(argv[i]));
+    if (trades && (travel || action == "--move" || action == "--velocity"))
+        trades->cancel(number<CombatId>(argv[i]));
     monitor.poll(world);
     if (action == "--height") {
         std::ostringstream out;
@@ -416,6 +453,8 @@ int execute(int argc, char** argv) {
     }
     if (action == "--status") {
         streamStats(world, logger);
+        if (trades) logger.info("trade.status","jobs="+std::to_string(state.battle.work.jobs.size())+
+                                " depleted="+std::to_string(state.battle.work.depleted.size()));
         if (cfg.population) {
             auto& p = state.battle.population;
             logger.info("population.status","participants="+std::to_string(p.participants.size())+
@@ -440,7 +479,9 @@ int execute(int argc, char** argv) {
         report(logger, rows);
         return 0;
     }
-    if (combatAction) {
+    if (trading) {
+        if (!tradeCommand(*trades,characters,state,world,action,{argv+i,static_cast<std::size_t>(count)})) return 0;
+    } else if (combatAction) {
         if (!fight(*combat,characters,state,world,action,argv+i)) return 0;
     } else if (characterAction) {
         CombatId actor{};
@@ -449,6 +490,7 @@ int execute(int argc, char** argv) {
             actor = number<CombatId>(argv[i]);
             characters.requirePlayer(actor);
             combat->requireAlive(actor);
+            if (trades) trades->requireIdle(actor);
             before = combat->maximum(actor);
         }
         if (!characters.execute(world, action, {argv+i, static_cast<std::size_t>(count)})) return 0;
@@ -456,11 +498,12 @@ int execute(int argc, char** argv) {
         if (combat && action == "--create") combat->sync();
     } else if (importing) {
         if (world.tick() || world.size()) throw std::runtime_error("Import requires an empty, unticked world");
-        auto seed = action == "--import-characters" ? characters.importSnapshot(source,combat.get()) : readSnapshot(source);
+        auto seed = action == "--import-characters" ? characters.importSnapshot(source,combat.get(),trades.get()) : readSnapshot(source);
         world.restore(seed.tick, std::move(seed.entities));
         state.profiles = std::move(seed.profiles);
         state.battle = std::move(seed.battle);
         if (combat) combat->sync();
+        if (trades) trades->sync();
     } else if (action == "--run" || action == "--run-for") {
         unsigned duration = 0;
         if (action == "--run-for") {

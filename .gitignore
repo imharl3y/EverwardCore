@@ -33,3 +33,6 @@ crafting.json
 combat.json
 damage-extra.json
 loot.json
+stations.json
+gathering-items.json
+fishing-items.json

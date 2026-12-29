@@ -13,6 +13,7 @@ struct Config {
     std::filesystem::path accounts, levels, equipment;
     std::filesystem::path combat{};
     bool population{};
+    bool trades{};
 
     [[nodiscard]] static Config load(std::filesystem::path const& file);
 };

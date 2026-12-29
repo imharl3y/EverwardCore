@@ -52,7 +52,7 @@ void roundTrip(Connection const& where, fs::path const& sqlRoot) {
     {
         Database db(where, sqlRoot);
         reject([&] { db.save({}); }, "Unmigrated writer succeeded");
-        require(db.migrate() == 16, "Expected a fresh database");
+        require(db.migrate() == 22, "Expected a fresh database");
         require(db.migrate() == 0, "Migrations repeated");
         require(db.load() == Checkpoint{}, "Incorrect initial state");
         db.save({3, {b, a}});
@@ -81,8 +81,9 @@ void roundTrip(Connection const& where, fs::path const& sqlRoot) {
     db.save({4, {b}});
     reject([&] { stale.save({5, {a}}); }, "Stale writer succeeded");
     require(stale.load() == Checkpoint{4, {b}}, "Deleted entity reappeared");
-    stale.save({World::maxTick, {}});
-    require(db.load() == Checkpoint{World::maxTick, {}}, "Failed to clear world");
+    // Leave room to schedule resource jobs before reaching the clock limit.
+    stale.save({World::maxTick - 300, {}});
+    require(db.load() == Checkpoint{World::maxTick - 300, {}}, "Failed to clear world");
     auto bound = db.load("terrain/scene");
     db.save(bound);
     reject([&] { (void)stale.load(); }, "Loaded physical world without map");
@@ -176,6 +177,49 @@ void roundTrip(Connection const& where, fs::path const& sqlRoot) {
     db.save(bound);
     reject([&]{ stale.save(bound); }, "Stale writer restored a collected drop");
     require(stale.load("terrain/scene") == bound, "Loot or dormant spawn reappeared");
+
+    auto& work = fight.work;
+    work.catalog = newUuid();
+    auto now = static_cast<std::int64_t>(bound.tick);
+    constexpr auto resource = 1'099'511'627'777LL;
+    work.depleted[resource] = now + 250;
+    work.jobs[a.id] = {resource+1,now+14,"",{a.x,a.y,a.z},false,0,0,0,0,30};
+    saved.trades[4'000'000'000u] = {201,6'000'000'000LL};
+    saved.firstCrafts = {1,UINT32_MAX};
+    saved.craftCooldowns = {{2,{1,1'700'000'000}}, {UINT32_MAX,{3,4'000'000'000LL}}};
+    std::string town(32,'a');
+    saved.storage[town][499] = sword;
+    saved.inventory.bag.erase(0);
+    db.save(bound);
+    require(stale.load("terrain/scene") == bound, "Gathering, trade, recipe or storage state changed");
+    changed = bound;
+    changed.profiles.at(a.id).inventory.bag.emplace(0,sword);
+    reject([&]{ db.save(changed); }, "Duplicate item in bag and shed");
+    changed = bound;
+    changed.profiles.at(a.id).storage[std::string(32,'b')][0] = sword;
+    reject([&]{ db.save(changed); }, "Duplicate item in two settlements");
+    changed = bound;
+    changed.battle.work.jobs.at(a.id).node = resource;
+    reject([&]{ db.save(changed); }, "Gathering a depleted node");
+    changed = bound;
+    changed.battle.work.catalog = newUuid();
+    reject([&]{ db.save(changed); }, "Gathering catalog changed");
+    changed = bound;
+    changed.battle.work.jobs.at(a.id).due = now;
+    reject([&]{ db.save(changed); }, "Already expired job");
+    require(stale.load("terrain/scene") == bound, "Invalid trade state partially committed");
+    work.jobs.at(a.id) = {0,now+45,newUuid(),{a.x,a.y,a.z},true,-1.25,4.5,12,60,90};
+    saved.storage.clear();
+    saved.inventory.bag.emplace(0,sword);
+    saved.trades.begin()->second.xp++;
+    saved.craftCooldowns.clear();
+    db.save(bound);
+    require(stale.load("terrain/scene") == bound, "Fishing job, withdrawal or skill update lost");
+    bound.tick = World::maxTick;
+    work.jobs.clear();
+    work.depleted.clear();
+    db.save(bound);
+    require(stale.load("terrain/scene") == bound, "Deleted jobs or depleted nodes reappeared");
 }
 
 void sqliteChecks(fs::path const& root) {

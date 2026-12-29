@@ -1,7 +1,7 @@
 """Sign in through the local Python account service for one native CLI request.
 
 Run python -B tools/character.py to list your characters. The helper prefers
-configs/phase7.local.conf and falls back to Phase 6 or Phase 5 configs for
+configs/phase8.local.conf and falls back to Phase 7, 6 or 5 configs for
 earlier actions. It prompts for credentials in your terminal and passes the
 one-request session token to worldserver on standard input.
 
@@ -31,7 +31,14 @@ COMBAT = {
     "spawn-enemy": "ID BASE LV X Y Z", "enemy": "ID",
 }
 POPULATION = {"enter": "ID", "leave": "ID", "population": "ID", "loot": "ID", "pickup": "ID BAG"}
-COMMANDS = CHARACTER | COMBAT | POPULATION
+TRADES = {
+    "resources": "ID RADIUS", "gather": "ID NODE", "activity": "ID", "cancel": "ID",
+    "trades": "ID", "waters": "ID", "fish": "ID X Y", "stations": "ID RADIUS",
+    "recipes": "ID STATION", "recipe": "ID RECIPE", "craft": "ID STATION RECIPE COUNT [CHOICES...]",
+    "sheds": "ID RADIUS", "storage": "ID KEY", "deposit": "ID KEY SLOT COUNT UUID",
+    "withdraw": "ID KEY SLOT COUNT UUID",
+}
+COMMANDS = CHARACTER | COMBAT | POPULATION | TRADES
 
 
 def request(service, executable, config, action, arguments, name, password):
@@ -50,11 +57,13 @@ def main():
     parser.add_argument("action", choices=COMMANDS, nargs="?", default="characters", metavar="ACTION")
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if len(args.arguments) != len(COMMANDS[args.action].split()):
+    if (len(args.arguments) < 4 if args.action == "craft" else len(args.arguments) != len(COMMANDS[args.action].split())):
         parser.error(f"Expected {args.action} {COMMANDS[args.action]}".rstrip())
     executable = CORE / ("build-win/Release/worldserver.exe" if sys.platform == "win32" else "build/worldserver")
-    config = CORE / "configs/phase7.local.conf"
-    if not config.exists() and args.action not in POPULATION:
+    config = CORE / "configs/phase8.local.conf"
+    if not config.exists() and args.action not in TRADES:
+        config = CORE / "configs/phase7.local.conf"
+    if not config.exists() and args.action not in POPULATION | TRADES:
         config = CORE / "configs/phase6.local.conf"
     if not config.exists() and args.action in CHARACTER:
         config = CORE / "configs/phase5.local.conf"

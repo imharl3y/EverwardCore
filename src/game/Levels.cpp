@@ -216,12 +216,12 @@ void Levels::validate(Character const& c) const {
     check(c.rested >= 0 && c.currency >= 0 && allocated(c) <= ranks_[static_cast<std::size_t>(level(c) - 1)].totalPoints);
 }
 
-std::int64_t Levels::award(Character& c, std::int64_t amount) const {
+std::int64_t Levels::award(Character& c, std::int64_t amount, bool useRested) const {
     validate(c);
     // Saturate before adding, even if the award is INT64_MAX.
     auto remaining = ranks_.back().xp - c.xp;
     if (amount <= 0 || remaining <= 0) return 0;
-    auto rested = std::min(c.rested, amount);
+    auto rested = useRested ? std::min(c.rested, amount) : 0;
     auto earned = std::min(amount, remaining);
     earned += std::min(rested, remaining - earned);
     c.xp += earned;

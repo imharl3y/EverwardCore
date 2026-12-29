@@ -250,15 +250,16 @@ EquipmentRules::EquipmentRules(std::filesystem::path const& file) {
     });
     require(!rules_.empty(), "Empty equipment catalog");
 
-    // Loot-only and crafting definitions supply stack limits, never equip permissions.
+    // Non-equipment catalogs supply stack limits, never equip permissions.
     auto addStack = [&](int id, int stack) {
         auto& rule = rules_[id];
         require(!rule.stack || rule.stack == stack, "Conflicting stack limits");
         rule.stack = stack;
     };
-    auto loot = file.parent_path() / "loot.json";
-    if (std::filesystem::exists(loot)) {
-        auto drops = readFile(loot);
+    for (auto filename : {"loot.json", "gathering-items.json", "fishing-items.json"}) {
+        auto path = file.parent_path() / filename;
+        if (!std::filesystem::exists(path)) continue;
+        auto drops = readFile(path);
         parser.document(drops);
         std::set<int> seen;
         parser.rows(drops, R"sql(
@@ -268,10 +269,10 @@ EquipmentRules::EquipmentRules(std::filesystem::path const& file) {
         )sql", [&](Row r) {
             require(r.integer(2) == 1);
             auto id = r.integer(0, 1, maxDefinition);
-            require(seen.insert(id).second, "Duplicate loot definition");
+            require(seen.insert(id).second, "Duplicate material definition");
             addStack(id, r.integer(1, 1, maxCount));
         });
-        require(!seen.empty(), "Empty loot item catalog");
+        require(!seen.empty(), "Empty material catalog");
     }
     auto crafting = file.parent_path() / "crafting.json";
     if (!std::filesystem::exists(crafting)) return;

@@ -7,13 +7,15 @@
 #include <utility>
 
 namespace everward {
+class TradeSkills;
 
 // One point per weapon rank. IDs are unsigned local table keys. A zero
 // weapon pool means the definition has no mastery, a zero slot is empty.
 class Mastery {
 public:
     explicit Mastery(std::filesystem::path const& directory);
-    void read(Character&, std::string const& skillsJson, std::string const& abilitiesJson) const;
+    void read(Character&, std::string const& skillsJson, std::string const& abilitiesJson,
+              TradeSkills const* trades = nullptr) const;
     void validate(Character const&) const;
     [[nodiscard]] std::uint32_t poolFor(Item const&) const;
     [[nodiscard]] int unspent(Character const&, std::uint32_t pool) const;

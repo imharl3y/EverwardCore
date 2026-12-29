@@ -72,11 +72,29 @@ struct PopulationState {
     bool operator==(PopulationState const&) const = default;
 };
 
+struct WorkOrder {
+    CombatId node{}, due{};
+    std::string tool;
+    Vec3 origin{};
+    bool fishing{};
+    double x{}, y{};
+    int definition{}, xp{}, ticks{};
+    bool operator==(WorkOrder const&) const = default;
+};
+
+struct WorkState {
+    std::string catalog;
+    std::map<CombatId,WorkOrder> jobs;
+    std::map<CombatId,CombatId> depleted;
+    bool operator==(WorkState const&) const = default;
+};
+
 struct Battle {
     std::map<CombatId, Vitals> players;
     std::map<CombatId, Enemy> enemies;
     std::vector<Impact> pending;
     PopulationState population{};
+    WorkState work{};
     bool operator==(Battle const&) const = default;
 };
 

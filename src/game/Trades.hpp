@@ -1,0 +1,49 @@
+#pragma once
+
+#include "game/Combat.hpp"
+#include "game/Crafting.hpp"
+#include "game/Fishing.hpp"
+#include "game/Gathering.hpp"
+#include "game/Storage.hpp"
+#include "game/TradeSkills.hpp"
+
+namespace everward {
+
+class Trades {
+public:
+    Trades(World const&, std::map<CombatId,Character>&, Battle&, Combat&, std::filesystem::path const&, Combat::Events);
+    void sync();
+    void tick();
+    void requireIdle(CombatId) const;
+    bool reserved(CombatId node) const;
+    void gather(CombatId, CombatId node);
+    void fish(CombatId, double x, double y);
+    bool cancel(CombatId);
+    CraftResult craft(CombatId, std::string const& station, std::uint32_t recipe, int quantity, std::vector<int> const&);
+    void transfer(CombatId, bool deposit, std::string const& town, int slot, int count, std::string const& uuid);
+    Storage const& storage() const { return storage_; }
+    Gathering const& gathering() const { return gathering_; }
+    Crafting const& crafting() const { return crafting_; }
+    TradeSkills const& skills() const { return skills_; }
+    Fishing const& fishing() const;
+
+private:
+    World const& world_;
+    std::map<CombatId,Character>& characters_;
+    Battle& battle_;
+    Combat& combat_;
+    Levels levels_;
+    TradeSkills skills_;
+    Storage storage_;
+    Gathering gathering_;
+    Crafting crafting_;
+    std::optional<Fishing> fishing_;
+    Combat::Events emit_;
+    std::mt19937 random_{std::random_device{}()};
+    Vec3 position(CombatId) const;
+    void start(CombatId, WorkOrder);
+    void publish(Character&&, std::uint32_t skill, std::int64_t xp, std::string const& event = {});
+    void finish(CombatId, WorkOrder const&);
+};
+
+} // namespace everward

@@ -21,7 +21,7 @@ public:
     [[nodiscard]] std::int64_t respecCost(Character const&) const;
     // Attribute order: constitution, focus, strength, dexterity, intelligence.
     [[nodiscard]] std::array<int, 5> effective(Character const&) const;
-    std::int64_t award(Character&, std::int64_t amount) const;
+    std::int64_t award(Character&, std::int64_t amount, bool useRested = true) const;
     void spend(Character&, int attribute, int count) const;
     void respec(Character&) const;
     void require(Character const&, Item const&, int slot) const;

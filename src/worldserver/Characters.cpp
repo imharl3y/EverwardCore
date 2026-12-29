@@ -96,11 +96,11 @@ int Characters::arity(std::string_view action) {
     return -1;
 }
 
-Checkpoint Characters::importSnapshot(std::filesystem::path const& file, Combat const* combat) const {
+Checkpoint Characters::importSnapshot(std::filesystem::path const& file, Combat const* combat, Trades const* trades) const {
     if (!accounts_) throw std::runtime_error("Character import requires account and rule files");
     Levels levels(config_.levels);
     EquipmentRules equipment(config_.equipment);
-    ImportRules rules{*accounts_, levels, equipment, combat};
+    ImportRules rules{*accounts_, levels, equipment, combat, trades};
     return readSnapshot(file, &rules);
 }
 

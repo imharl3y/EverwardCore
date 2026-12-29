@@ -1,4 +1,5 @@
 #include "game/Mastery.hpp"
+#include "game/TradeSkills.hpp"
 
 #ifdef EVERWARD_WINSQLITE
 #include <winsqlite/winsqlite3.h>
@@ -122,7 +123,7 @@ Mastery::Mastery(std::filesystem::path const& directory) {
     }
 }
 
-void Mastery::read(Character& c, std::string const& skills, std::string const& abilities) const {
+void Mastery::read(Character& c, std::string const& skills, std::string const& abilities, TradeSkills const* trades) const {
     Reader db;
     Character next;
     // Import the independent character documents only. A missing bar stays
@@ -138,14 +139,18 @@ void Mastery::read(Character& c, std::string const& skills, std::string const& a
                 [](auto* row) { check(number(row, 0) == 1); }, skills);
         db.rows(R"(SELECT key,type,value FROM json_each(?1,'$.progress'))", [&](auto* row) {
             Id pool = poolKey(row);
-            if (!pools_.contains(pool)) return; // Craft and gathering progress belong to other systems.
+            bool trade = trades && trades->known(pool);
+            if (!trade && !pools_.contains(pool)) return;
             check(text(row, 1) == "array");
-            auto& m = next.mastery[pool];
             db.rows(R"(SELECT json_array_length(?1),json_type(?1,'$[0]'),json_type(?1,'$[1]'),
                               json_extract(?1,'$[0]'),json_extract(?1,'$[1]'))", [&](auto* values) {
                 check(number(values, 0) == 2 && text(values, 1) == "integer" && text(values, 2) == "integer");
-                m.rank = number(values, 3);
-                m.xp = number(values, 4);
+                if (trade) next.trades[pool] = {number(values,3),number(values,4)};
+                else {
+                    auto& m = next.mastery[pool];
+                    m.rank = number(values, 3);
+                    m.xp = number(values, 4);
+                }
             }, text(row, 2));
         }, skills);
     }
@@ -190,6 +195,10 @@ void Mastery::read(Character& c, std::string const& skills, std::string const& a
         }
     }
     validate(next);
+    if (trades) {
+        trades->validate(next);
+        c.trades.swap(next.trades);
+    }
     c.mastery.swap(next.mastery);
 }
 

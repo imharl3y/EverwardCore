@@ -3,10 +3,25 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <set>
+#include <utility>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace everward {
+
+// Local trade progression keys use the lower-case ASCII skill name.
+constexpr std::uint32_t tradeKey(std::string_view name) {
+    std::uint32_t id = 0xffffffffu;
+    for (char ch : name) {
+        auto byte = static_cast<unsigned char>(ch);
+        if (byte >= 'A' && byte <= 'Z') byte += 'a'-'A';
+        id ^= byte;
+        for (int i = 0; i < 8; ++i) id = (id >> 1) ^ (id & 1 ? 0xedb88320u : 0u);
+    }
+    return ~id;
+}
 
 struct Item {
     std::string instance;
@@ -29,6 +44,12 @@ struct MasteryState {
     bool operator==(MasteryState const&) const = default;
 };
 
+struct TradeProgress {
+    int rank{};
+    std::int64_t xp{};
+    bool operator==(TradeProgress const&) const = default;
+};
+
 struct Character {
     std::int64_t id{};
     std::string uuid, owner;
@@ -39,6 +60,10 @@ struct Character {
     std::int64_t rested{};
     std::string accountRef{};
     std::map<std::uint32_t, MasteryState> mastery{};
+    std::map<std::uint32_t, TradeProgress> trades{};
+    std::set<std::uint32_t> firstCrafts{};
+    std::map<std::uint32_t,std::pair<int,std::int64_t>> craftCooldowns{};
+    std::map<std::string,std::map<int,Item>> storage{};
     bool operator==(Character const&) const = default;
 };
 

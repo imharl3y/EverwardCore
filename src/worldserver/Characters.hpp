@@ -17,7 +17,7 @@ class Characters {
 public:
     Characters(Config const& config, Profiles& profiles);
     [[nodiscard]] static int arity(std::string_view action);
-    [[nodiscard]] Checkpoint importSnapshot(std::filesystem::path const& file, Combat const* combat) const;
+    [[nodiscard]] Checkpoint importSnapshot(std::filesystem::path const& file, Combat const*, Trades const*) const;
     void validate() const;
     void authorize(std::int64_t id);
     void requirePlayer(std::int64_t id);

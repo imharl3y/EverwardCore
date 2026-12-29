@@ -15,6 +15,10 @@ void validateInventory(Inventory const& inventory);
 class EquipmentRules {
 public:
     explicit EquipmentRules(std::filesystem::path const& file);
+    [[nodiscard]] int stack(int definition) const {
+        auto it = rules_.find(definition);
+        return it == rules_.end() ? 0 : it->second.stack;
+    }
     void validate(Inventory const& inventory) const;
     void equip(Inventory& inventory, int bag, int slot, std::string const& expected) const;
     void unequip(Inventory& inventory, int slot, std::string const& expected) const;
