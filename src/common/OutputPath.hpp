@@ -32,6 +32,8 @@ inline std::filesystem::path outputPath(std::filesystem::path const& path, bool 
         throw std::runtime_error("Output must be a file");
 
     auto name = lowerAscii(resolved.filename());
+    if (name.ends_with(".terrain"))
+        throw std::runtime_error("A terrain asset cannot be used for output");
     for (std::string const baseline : {"terrain-world.sqlite", "characters.sqlite", "accounts.sqlite", "nw.sqlite"})
         if (name == baseline || name.starts_with(baseline + "-"))
             throw std::runtime_error("The baseline database is reserved for the existing server");

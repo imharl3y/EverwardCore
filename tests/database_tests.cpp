@@ -52,7 +52,7 @@ void roundTrip(Connection const& where, fs::path const& sqlRoot) {
     {
         Database db(where, sqlRoot);
         reject([&] { db.save({}); }, "Unmigrated writer succeeded");
-        require(db.migrate() >= 3, "Expected a fresh database");
+        require(db.migrate() == 4, "Expected a fresh database");
         require(db.migrate() == 0, "Migrations repeated");
         require(db.load() == Checkpoint{}, "Incorrect initial state");
         db.save({3, {b, a}});
@@ -83,6 +83,11 @@ void roundTrip(Connection const& where, fs::path const& sqlRoot) {
     require(stale.load() == Checkpoint{4, {b}}, "Deleted entity reappeared");
     stale.save({World::maxTick, {}});
     require(db.load() == Checkpoint{World::maxTick, {}}, "Failed to clear world");
+    auto bound = db.load("terrain/scene");
+    db.save(bound);
+    reject([&] { (void)stale.load(); }, "Loaded physical world without map");
+    reject([&] { (void)stale.load("terrain/another"); }, "Loaded world with wrong scene");
+    require(stale.load("terrain/scene") == bound, "Bound world did not reopen");
 }
 
 void sqliteChecks(fs::path const& root) {

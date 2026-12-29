@@ -1,13 +1,17 @@
 #pragma once
 
+#include "game/Movement.hpp"
+
 #include <chrono>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace everward {
@@ -39,11 +43,18 @@ public:
     static constexpr std::uint64_t maxTick = (std::numeric_limits<std::int64_t>::max)();
     static constexpr double regionSize = 256.0;
 
+    World() = default;
+    explicit World(std::shared_ptr<PhysicalMap> map) : map_(std::move(map)) {}
+    [[nodiscard]] PhysicalMap const* map() const { return map_.get(); }
+    [[nodiscard]] Entity const& entity(std::int64_t id) const { return entities_.at(id); }
+    [[nodiscard]] Kinematics const& body(std::int64_t id) const;
+    void walk(std::int64_t id, double vx, double vy, bool jump = false);
+
     static void validate(Entity const& entity);
     void spawn(Entity entity);
     void despawn(std::int64_t id);
     void move(std::int64_t id, double x, double y, double z);
-    // Velocity in metres/second lasts until replaced, moved, despawned or restored.
+    // Metres per second. Gravity and contacts modify velocity on a physical map.
     void setVelocity(std::int64_t id, double vx, double vy, double vz);
     [[nodiscard]] std::vector<Entity> snapshot() const;
     void restore(std::uint64_t tick, std::vector<Entity> entities);
@@ -82,6 +93,8 @@ private:
     std::map<std::int64_t, Entity> entities_;
     std::map<Region, std::set<std::int64_t>> regions_;
     std::map<std::int64_t, Motion> motion_;
+    std::shared_ptr<PhysicalMap> map_;
+    std::map<std::int64_t, Kinematics> bodies_;
 };
 
 } // namespace everward

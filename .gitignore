@@ -21,3 +21,6 @@ __pycache__/
 /backups/
 /data/
 /captures/
+/maps/
+*.terrain
+*.pak

@@ -2,6 +2,7 @@
 #include "common/Logger.hpp"
 #include "common/OutputPath.hpp"
 #include "worldserver/Snapshot.hpp"
+#include "game/Interest.hpp"
 
 #include <charconv>
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -24,15 +26,19 @@ namespace fs = std::filesystem;
 volatile std::sig_atomic_t stopping = 0;
 void stop(int) { stopping = 1; }
 
-constexpr auto help = R"(EverwardCore worldserver 0.1
-worldserver [--config FILE] [--sql DIR] ACTION
+constexpr auto help = R"(EverwardCore worldserver 0.2
+worldserver [--config FILE] [--sql DIR] [--watch ID RADIUS] ACTION
   --migrate                        apply schema migrations
   --status                         read the saved tick and population
   --region RX RY                   list entities by integer region indices
   --nearby X Y Z RADIUS            list entities within a sphere in metres
   --import-snapshot FILE           read standalone SQLite backup into an empty world
   --spawn ID NAME X Y Z            add an entity and checkpoint
-  --move ID X Y Z                  relocate an entity and checkpoint
+  --move ID X Y Z                  teleport to a valid placement and checkpoint
+  --height X Y                     sample terrain in metres
+  --body ID                        show feet, velocity and contacts
+  --walk ID VX VY TICKS            simulate horizontal velocity with gravity
+  --jump ID VX VY TICKS            jump from support and simulate movement
   --despawn ID                     remove an entity and checkpoint
   --velocity ID VX VY VZ TICKS     simulate motion for a fixed duration
   --ticks N                        advance N deterministic steps
@@ -81,7 +87,44 @@ std::string status(World const& w) {
             + " regions=" + std::to_string(w.regionCount());
 }
 
-void run(World& w, Database& db, Logger& logger, unsigned duration) {
+struct Monitor {
+    Logger& logger;
+    std::optional<Interest> watch;
+    void poll(World const& w) {
+        if (!watch) return;
+        auto events = watch->poll(w);
+        auto emit = [&](char const* event, std::int64_t id) {
+            logger.info(event, "tick=" + std::to_string(w.tick()) + " id=" + std::to_string(id));
+        };
+        for (auto const& e : events.entered) emit("interest.enter", e.id);
+        for (auto const& e : events.updated) emit("interest.update", e.id);
+        for (auto id : events.left) emit("interest.leave", id);
+    }
+};
+
+void streamStats(World const& w, Logger& logger) {
+    if (auto map = w.map()) {
+        auto const& t = map->terrain();
+        auto scene = map->scene();
+        logger.info("world.stream", "tiles=" + std::to_string(t.cachedTiles()) +
+            " tile_loads=" + std::to_string(t.loads()) +
+            " cells=" + std::to_string(scene ? scene->cachedCells() : 0) +
+            " cell_loads=" + std::to_string(scene ? scene->loads() : 0));
+    }
+}
+
+void reportBody(World const& w, Logger& logger, std::int64_t id) {
+    auto const& b = w.body(id);
+    std::ostringstream out;
+    out << std::setprecision(17) << std::boolalpha << "id=" << id
+        << " x=" << b.feet.x << " y=" << b.feet.y << " z=" << b.feet.z
+        << " vx=" << b.velocity.x << " vy=" << b.velocity.y << " vz=" << b.velocity.z
+        << " grounded=" << b.grounded << " blocked=" << b.blocked << " ceiling=" << b.ceiling;
+    logger.info("world.body", out.str());
+}
+
+void run(World& w, Database& db, Monitor& monitor, unsigned duration) {
+    auto& logger = monitor.logger;
     std::signal(SIGINT, stop);
     std::signal(SIGTERM, stop);
     logger.info("world.started", status(w) + " hz=30");
@@ -94,23 +137,28 @@ void run(World& w, Database& db, Logger& logger, unsigned duration) {
         auto now = steady_clock::now();
         auto delta = duration_cast<nanoseconds>(now - previous);
         auto outcome = w.advance(delta);
+        if (outcome.steps) monitor.poll(w);
         previous = now;
         dropped += outcome.dropped;
         if (duration && now - start >= seconds(duration)) break;
         if (now >= nextSave) {
             db.save({w.tick(), w.snapshot()});
             logger.info("world.checkpoint", status(w) + " dropped=" + std::to_string(dropped));
+            streamStats(w, logger);
             nextSave = now + seconds(5);
         }
     }
     logger.info("world.stopping", status(w) + " dropped=" + std::to_string(dropped));
 }
 
-void manual(World& w, std::string_view arg) {
+void manual(World& w, Monitor& monitor, std::string_view arg) {
     auto steps = number<std::uint64_t>(arg);
     if (steps == 0 || steps > 10'000'000 || steps > World::maxTick - w.tick())
         throw std::invalid_argument("Expected 1..10000000 steps within the clock range");
-    for (std::uint64_t i = 0; i < steps; ++i) w.step();
+    for (std::uint64_t i = 0; i < steps; ++i) {
+        w.step();
+        monitor.poll(w);
+    }
 }
 
 void report(Logger& logger, std::vector<Entity> const& matches) {
@@ -130,26 +178,39 @@ int execute(int argc, char** argv) {
         return 0;
     }
     fs::path config = "configs/worldserver.conf", sql = "sql";
+    std::optional<Interest> observer;
     int i = 1;
     while (i + 1 < argc) {
         std::string_view flag(argv[i]);
         if (flag == "--config") config = argv[i + 1];
         else if (flag == "--sql") sql = argv[i + 1];
+        else if (flag == "--watch" && i + 2 < argc && !observer) {
+            observer.emplace(number<std::int64_t>(argv[i + 1]), number<double>(argv[i + 2]));
+            ++i;
+        }
         else break;
         i += 2;
     }
     if (i >= argc) throw std::invalid_argument("Missing action. See --help");
     std::string_view action(argv[i++]);
     auto count = argc - i;
+    bool travel = action == "--walk" || action == "--jump";
+    if (observer && !travel && action != "--velocity" && action != "--ticks" &&
+        action != "--run-for" && action != "--run")
+        throw std::invalid_argument("Use --watch with a simulation action");
     if (!((count == 0 && (action == "--status" || action == "--migrate" || action == "--run")) ||
           (count == 1 && (action == "--ticks" || action == "--import-snapshot" ||
-                          action == "--despawn" || action == "--run-for")) ||
-          (count == 2 && action == "--region") ||
-          (count == 4 && (action == "--move" || action == "--nearby")) ||
+                          action == "--despawn" || action == "--run-for" || action == "--body")) ||
+          (count == 2 && (action == "--region" || action == "--height")) ||
+          (count == 4 && (action == "--move" || action == "--nearby" || travel)) ||
           (count == 5 && (action == "--spawn" || action == "--velocity"))))
         throw std::invalid_argument("Unknown action or incorrect arguments. See --help");
 
     auto cfg = Config::load(config);
+    std::shared_ptr<PhysicalMap> map;
+    if (!cfg.terrain.empty()) map = std::make_shared<PhysicalMap>(cfg.terrain, cfg.scene);
+    if (!map && (travel || action == "--height" || action == "--body"))
+        throw std::invalid_argument("Set terrain in the configuration to enable physics");
     Checkpoint seed;
     if (action == "--import-snapshot") {
         auto source = fs::canonical(argv[i]);
@@ -158,15 +219,30 @@ int execute(int argc, char** argv) {
         seed = readSnapshot(source);
     }
     Logger logger(cfg.log);
+    Monitor monitor{logger, std::move(observer)};
     auto db = open(cfg, sql);
     auto applied = db->migrate();
     if (applied || action == "--migrate")
         logger.info("database.migrated", "backend=" + cfg.backend + " applied=" + std::to_string(applied));
     if (action == "--migrate") return 0;
-    auto state = db->load();
-    World world;
+    auto state = db->load(map ? map->identity() : "");
+    World world(map);
     world.restore(state.tick, std::move(state.entities));
+    monitor.poll(world);
+    if (action == "--height") {
+        std::ostringstream out;
+        out << std::setprecision(17) << "height=" << map->terrain().height(number<double>(argv[i]),
+                                                                            number<double>(argv[i+1]));
+        logger.info("terrain.height", out.str());
+        return 0;
+    }
+    if (action == "--body") {
+        streamStats(world, logger);
+        reportBody(world, logger, number<std::int64_t>(argv[i]));
+        return 0;
+    }
     if (action == "--status") {
+        streamStats(world, logger);
         logger.info("world.status", status(world));
         return 0;
     }
@@ -188,9 +264,14 @@ int execute(int argc, char** argv) {
             duration = number<unsigned>(argv[i]);
             if (duration == 0) throw std::invalid_argument("Duration must be positive");
         }
-        run(world, *db, logger, duration);
+        run(world, *db, monitor, duration);
     } else if (action == "--ticks") {
-        manual(world, argv[i]);
+        manual(world, monitor, argv[i]);
+    } else if (travel) {
+        auto id = number<std::int64_t>(argv[i]);
+        world.walk(id, number<double>(argv[i+1]), number<double>(argv[i+2]), action == "--jump");
+        manual(world, monitor, argv[i+3]);
+        reportBody(world, logger, id);
     } else {
         auto id = number<std::int64_t>(argv[i]);
         if (action == "--despawn") world.despawn(id);
@@ -201,11 +282,13 @@ int execute(int argc, char** argv) {
             if (action == "--move") world.move(id, x, y, z);
             else {
                 world.setVelocity(id, x, y, z);
-                manual(world, argv[i+4]);
+                manual(world, monitor, argv[i+4]);
+                if (map) reportBody(world, logger, id);
             }
         }
     }
     db->save({world.tick(), world.snapshot()});
+    streamStats(world, logger);
     logger.info("world.saved", status(world));
     return 0;
 }

@@ -96,8 +96,15 @@ void World::spawn(Entity entity) {
     if (!inserted)
         throw std::invalid_argument("Duplicate entity ID");
     try {
+        if (map_) {
+            auto& e = it->second;
+            auto state = map_->place({e.x, e.y, e.z});
+            e.z = state.feet.z;
+            bodies_.emplace(e.id, state);
+        }
         attach(it->first, region);
     } catch (...) {
+        bodies_.erase(it->first);
         entities_.erase(it);
         throw;
     }
@@ -107,6 +114,7 @@ void World::despawn(std::int64_t id) {
     auto const& entity = entities_.at(id);
     detach(id, regionAt(entity.x, entity.y));
     motion_.erase(id);
+    bodies_.erase(id);
     entities_.erase(id);
 }
 
@@ -124,14 +132,38 @@ void World::relocate(Entity& entity, Point destination) {
 }
 
 void World::move(std::int64_t id, double x, double y, double z) {
+    if (map_) {
+        auto state = map_->place({x, y, z});
+        relocate(entities_.at(id), {x, y, state.feet.z});
+        bodies_.at(id) = state;
+        return;
+    }
     relocate(entities_.at(id), {x, y, z});
     motion_.erase(id);
+}
+
+Kinematics const& World::body(std::int64_t id) const {
+    if (!map_) throw std::logic_error("Configure terrain to use character physics");
+    return bodies_.at(id);
+}
+
+void World::walk(std::int64_t id, double vx, double vy, bool jump) {
+    auto const& state = body(id);
+    if (jump && !state.grounded)
+        throw std::invalid_argument("Jump requires ground contact");
+    setVelocity(id, vx, vy, jump ? PhysicalMap::jumpSpeed : state.velocity.z);
 }
 
 void World::setVelocity(std::int64_t id, double vx, double vy, double vz) {
     auto const& e = entities_.at(id);
     if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz))
         throw std::invalid_argument("Velocity must be finite");
+    if (map_) {
+        auto& state = bodies_.at(id);
+        state.velocity = {vx, vy, vz};
+        if (vz > 0) state.grounded = false;
+        return;
+    }
     if (vx == 0 && vy == 0 && vz == 0)
         motion_.erase(id);
     else
@@ -186,7 +218,7 @@ void World::restore(std::uint64_t tick, std::vector<Entity> entities) {
         throw std::invalid_argument("Invalid persisted tick");
     // Build a replacement before publishing. Velocity and scheduler phase
     // belong to the previous process, never to a restored character.
-    World replacement;
+    World replacement(map_);
     replacement.tick_ = tick;
     for (auto& entity : entities)
         replacement.spawn(std::move(entity));
@@ -196,6 +228,28 @@ void World::restore(std::uint64_t tick, std::vector<Entity> entities) {
 void World::simulate(std::uint64_t steps) {
     if (steps > maxTick - tick_)
         throw std::overflow_error("World tick overflow");
+    if (!steps) return;
+    if (map_) {
+        // Publish only after every moving body finishes the full catch-up.
+        // Invalid inputs or a failed asset read leave the clock and grid intact.
+        std::vector<std::pair<std::int64_t, Kinematics>> changes;
+        for (auto const& [id, state] : bodies_) {
+            if (state.grounded && state.velocity == Vec3{} && !state.blocked && !state.ceiling)
+                continue;
+            auto next = state;
+            for (std::uint64_t i = 0; i < steps; ++i)
+                next = map_->advance(next);
+            (void)regionAt(next.feet.x, next.feet.y);
+            checkHeight(next.feet.z);
+            changes.emplace_back(id, next);
+        }
+        for (auto const& [id, next] : changes) {
+            relocate(entities_.at(id), {next.feet.x, next.feet.y, next.feet.z});
+            bodies_.at(id) = next;
+        }
+        tick_ += steps;
+        return;
+    }
     // Anchor straight-line motion at its input tick to avoid accumulating
     // floating-point error. Validate every endpoint before publishing a step.
     auto prepare = [&](std::uint64_t at) {

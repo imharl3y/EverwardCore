@@ -37,7 +37,7 @@ std::vector<Migration> scripts(std::filesystem::path const& root) {
     for (auto const& entry : std::filesystem::directory_iterator(root))
         if (entry.is_regular_file() && entry.path().extension() == ".sql") paths.push_back(entry.path());
     std::sort(paths.begin(), paths.end());
-    if (paths.size() < 3) throw std::runtime_error("Missing core migrations");
+    if (paths.size() < 4) throw std::runtime_error("Missing core migrations");
     std::vector<Migration> result;
     for (auto const& path : paths) {
         auto name = path.filename().string();
@@ -69,6 +69,14 @@ std::pair<Integer, Integer> state(Driver& db, bool lock = false) {
     return {tick, revision};
 }
 
+bool checkMap(Driver& db, std::string const& map) {
+    auto rows = db.query("SELECT singleton, asset_ids FROM everward_map");
+    if (rows.empty()) return false;
+    if (rows.size() != 1 || rows.front() != Row{Integer{1}, map})
+        throw std::runtime_error("World requires its original terrain and collision scene");
+    return true;
+}
+
 } // namespace
 
 void db::checkTables(Rows const& tables) {
@@ -78,6 +86,7 @@ void db::checkTables(Rows const& tables) {
     if (names.erase("everward_migrations")) {
         names.erase("everward_world");
         names.erase("everward_entities");
+        names.erase("everward_map");
         if (names.empty()) return;
     }
     throw std::runtime_error("Refusing non-Everward database. Use a separate, empty database.");
@@ -88,6 +97,7 @@ struct Database::Impl {
     std::filesystem::path root;
     Integer revision = 0;
     bool ready = false;
+    std::string mapId{};
 
     Driver& checked() const {
         if (!ready) throw std::logic_error("Call migrate before loading or saving");
@@ -138,10 +148,11 @@ std::size_t Database::migrate() {
     return files.size() - installed.size();
 }
 
-Checkpoint Database::load() {
+Checkpoint Database::load(std::string const& mapId) {
     auto& driver = impl_->checked();
     Transaction reader(driver, false);
     auto [tick, revision] = state(driver);
+    checkMap(driver, mapId);
     Checkpoint snapshot{static_cast<std::uint64_t>(tick), {}};
     for (auto& row : driver.query("SELECT id, name, x, y, z FROM everward_entities ORDER BY id")) {
         auto& entity = snapshot.entities.emplace_back(std::get<Integer>(row[0]), std::get<std::string>(row[1]),
@@ -150,6 +161,7 @@ Checkpoint Database::load() {
         World::validate(entity);
     }
     reader.commit();
+    impl_->mapId = mapId;
     impl_->revision = revision;
     return snapshot;
 }
@@ -163,6 +175,8 @@ void Database::save(Checkpoint const& snapshot) {
     if (revision != impl_->revision) throw std::runtime_error("Stale checkpoint. Reload before saving.");
     if (revision == (std::numeric_limits<Integer>::max)()) throw std::overflow_error("Revision overflow");
     if (snapshot.tick < static_cast<std::uint64_t>(tick)) throw std::invalid_argument("World tick cannot decrease");
+    if (!checkMap(driver, impl_->mapId) && !impl_->mapId.empty())
+        driver.prepare("INSERT INTO everward_map (singleton, asset_ids) VALUES (1, ?)")->execute({impl_->mapId});
     driver.exec("DELETE FROM everward_entities");
     auto insert = driver.prepare("INSERT INTO everward_entities (id, name, x, y, z) VALUES (?, ?, ?, ?, ?)");
     for (auto const& e : snapshot.entities) insert->execute({e.id, e.name, e.x, e.y, e.z});

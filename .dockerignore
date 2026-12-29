@@ -10,4 +10,6 @@
 !configs/worldserver.conf
 **/*.local.conf
 **/*.sqlite*
+**/*.terrain
+**/*.pak
 **/__pycache__

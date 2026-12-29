@@ -1,4 +1,4 @@
-# EverwardCore 0.1
+# EverwardCore 0.2
 
 EverwardCore is a standalone C++23 simulation. The C++ process listens on no network ports and needs no game client, packet captures or recordings. The existing launcher still uses the Python server. The two worlds have separate databases and progress never syncs between them.
 
@@ -38,10 +38,51 @@ The scout travels two metres in 30 ticks and crosses a region boundary. Both que
 | 1 | CMake build, validated configuration, structured logging, console entry point and tests | src/common, src/worldserver, tests |
 | 2 | SQLite and optional MySQL drivers, ordered migrations, transactional checkpoints and stale writer detection | src/database, sql |
 | 3 | Single-owner world, deterministic stepping, real-time clock, entity creation and removal, movement and spatial queries | src/game |
+| 4 | Ground movement, gravity, jumping, swept collision, streamed terrain and static geometry, per-observer visibility | src/game, tests/physics.py |
 
-The design follows TrinityCore's separation of common utilities, persistence, game logic and a thin worldserver executable. This implementation has its own schema and behavior. No TrinityCore sources or game assets are needed.
+The design follows TrinityCore's separation of common utilities, persistence, game logic and a thin worldserver executable. The schema and implementation are independent. The build, default linear world and automated tests need no external game assets.
 
-The scheduler runs at 30 Hz with up to five catch-up steps per update. It reports dropped steps and saves every five seconds and on orderly shutdown. Each save replaces the full population in a transaction. Regions are 256 m squares in XY. Radius queries use XYZ. The catch-up limit, region size and save interval are implementation choices. Velocity is linear and transient. Position, identity and world tick persist. There is no terrain collision, gameplay, login, client transport or account ownership in this build.
+The scheduler runs at 30 Hz with up to five catch-up steps per update. It reports dropped steps and saves every five seconds and on orderly shutdown. Each save replaces the full population in a transaction. Regions are 256 m squares in XY. Radius queries use XYZ. The catch-up limit, region size and save interval are implementation choices. Position, identity and world tick persist. Velocity resets at process exit. This build has no login, client transport or account ownership.
+
+## Phase 4 movement and streaming
+
+Enable physics by pointing a **local** configuration at a format 1 tiled elevation file. Add a format 2 SQLite collision index for static mesh contacts. Both inputs are read-only. Keep them outside Git. A terrain-only world has no mesh collision. A config without either field retains the original linear simulation.
+
+Create `configs/phase4.local.conf` with the following settings, adjusting the asset paths for your installation. Use a dedicated database. Relative paths start at the directory containing the config.
+
+```ini
+backend=sqlite
+database=../var/phase4.sqlite
+terrain=../maps/world.terrain
+scene=../maps/world-collision.sqlite
+```
+
+On a new world, import a closed snapshot using `--config configs/phase4.local.conf --import-snapshot FILE` or spawn an entity at a clear position on the map. The first save binds the terrain and scene UUIDs to that database. A missing or different binding will stop subsequent loads. To try a different map or add a scene to a terrain-only world, select another database. Migration 004 adds the binding table to 0.1 databases and preserves entities.
+
+These PowerShell examples assume entity 1 exists and is standing on the ground. The movement commands change the selected simulation database.
+
+```powershell
+$cfg = 'configs/phase4.local.conf'
+.\Start-EverwardCore.bat --config $cfg --status
+.\Start-EverwardCore.bat --config $cfg --body 1
+.\Start-EverwardCore.bat --config $cfg --watch 1 60 --walk 1 3 0 30
+.\Start-EverwardCore.bat --config $cfg --jump 1 2 0 45
+```
+
+| Control | Behavior |
+| --- | --- |
+| `--height X Y` | Bilinear ground elevation, including across tile seams |
+| `--walk ID VX VY TICKS` | Initial horizontal velocity in metres per second for a fixed simulation interval |
+| `--jump ID VX VY TICKS` | Requires support, then applies upward speed and gravity |
+| `--body ID` | Current feet, velocity and contact flags. Movement commands also print the final tick before velocity resets |
+| `--move ID X Y Z` | Administrative teleport with destination validation. Use walk for a swept path |
+| `--watch ID RADIUS` | Precede a simulation action to log nearby entity enter, update and leave events. The observer is excluded |
+
+Motion uses the dry-ground constants from the existing Python simulator. Feet are Z-up. The upright box is 0.7 m wide and 1.8 m high. Gravity is 9.81 m/s² and jump speed is 5 m/s. The controller samples terrain at quarter-cell intervals or closer, follows walkable slopes up to a 1:1 grade and sweeps against two-sided triangles and optional in-memory boxes. It rejects initial penetration and limits sliding to eight passes. These are baseline simulation choices. Water, underground layers, changing destructibles and collision between characters are outside this implementation.
+
+The terrain reader retains up to 16 tiles within a 256 MiB budget. Static meshes use 8 m cells with a 128-cell cache, projected triangle reuse and a direct spatial query for large sweeps. The `world.stream` log reports resident tiles, cells and loads for the current process. The entity index remains in memory. Each observer receives a separate set of visibility changes after manual ticks or real-time scheduler updates.
+
+Run `ctest --test-dir build-win -C Release -R "movement|terrain|collision|scene|physics" --output-on-failure` to exercise Phase 4 with synthetic data, including a two-tile crossing, a wall, a jump and a restart.
 
 ## Baseline and import
 
@@ -69,7 +110,7 @@ The importer reads the tick, active character IDs, names and saved positions. Mi
 
 ## Build from source
 
-Run from EverwardCore. Use CMake 3.25 or newer, a C++23 compiler and Python 3.10+ for the lifecycle test. For Windows use a recent Windows SDK with WinSQLite. For Debian the tested toolchain is GCC 14 with SQLite 3.38+ including JSON functions.
+Run from EverwardCore. Use CMake 3.25 or newer, a C++23 compiler and Python 3.10+ for the integration tests. For Windows use a recent Windows SDK with WinSQLite. For Debian the tested toolchain is GCC 14 with SQLite 3.38+. Enable SQLite JSON functions and RTree support for physics. The Python integration tests also need sqlite3 with RTree.
 
 ```powershell
 cmake -S . -B build-win -A x64
