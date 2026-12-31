@@ -333,3 +333,11 @@ try {
     Remove-Item Env:EVERWARD_TEST_PASSWORD
 }
 ```
+
+## License
+
+EverwardCore is free software. You may redistribute it and modify it under the terms of the [GNU Affero General Public License](LICENSE) as published by the Free Software Foundation, either version 3 of the License or, at your option, any later version (`AGPL-3.0-or-later`).
+
+EverwardCore comes without any warranty, including the implied warranties of merchantability or fitness for a particular purpose.
+
+This license covers the project's original code, build scripts and SQL files. Third-party software retains its own licenses. No rights to the New World client, game assets, trademarks or proprietary game data are granted here.
