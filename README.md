@@ -4,6 +4,8 @@ EverwardCore is a standalone C++23 simulation. The C++ process listens on no net
 
 For a fresh clone, start with [Build from source](#build-from-source) or [Docker](#docker). The Windows launcher is included. Executables and private world data stay local.
 
+> **Local development files** — Git ignores the root `tests/` and `tools/` folders. The standalone server builds and runs without them. The private launcher, export scripts and test commands below need the matching local files. Back up both folders before updating a checkout that previously tracked them.
+
 For an existing local host checkout, [Play-EverwardCore.bat](Play-EverwardCore.bat) opens the [saved C++ client world](docs/client-world.md). The desktop launcher can use the same server with its existing login. See [MySQL layout and migration](docs/mysql-world.md). Python still handles startup, sign-in and the original client's network transport.
 
 ## Try the Windows build
@@ -295,19 +297,17 @@ The position-only `--import-snapshot` reads the tick, active character IDs, name
 
 ## Build from source
 
-Run from EverwardCore. Use CMake 3.25 or newer, a C++23 compiler and Python 3.10+ for the integration tests. For Windows use a recent Windows SDK with WinSQLite. For Debian the tested toolchain is GCC 14 with SQLite 3.38+. Enable SQLite JSON functions and RTree support for physics. The Python integration tests also need sqlite3 with RTree.
+Run from EverwardCore. Use CMake 3.25 or newer, a C++23 compiler and the platform dependencies below. For Windows use a recent Windows SDK with WinSQLite. For Debian the tested toolchain is GCC 14 with SQLite 3.38+. Enable SQLite JSON functions and RTree support for physics. If you supply the local test suite, CMake enables it by default and requires Python 3.10+ with SQLite RTree support. Use `-DBUILD_TESTING=OFF` to build only the server.
 
 ```powershell
 cmake -S . -B build-win -A x64
 cmake --build build-win --config Release --parallel
-ctest --test-dir build-win -C Release --output-on-failure
 ```
 
 ```sh
-# Debian with cmake, g++, make, python3, libsqlite3-dev, libssl-dev and libmariadb-dev
+# Debian with cmake, g++, make, libsqlite3-dev, libssl-dev and libmariadb-dev
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DEVERWARD_MYSQL=ON
 cmake --build build -j 4
-ctest --test-dir build --output-on-failure
 ./build/worldserver --status
 ```
 
@@ -320,6 +320,10 @@ docker build -t everwardcore:local .
 docker run --rm --network none -v everward-data:/core/var everwardcore:local --run-for 10
 docker run --rm --network none -v everward-data:/core/var everwardcore:local --status
 ```
+
+### Optional local checks
+
+With the local `tests/` and `tools/` folders present, run `ctest --test-dir build-win -C Release --output-on-failure` on Windows or `ctest --test-dir build --output-on-failure` on Debian after building with `-DBUILD_TESTING=ON`.
 
 Run the full MySQL 8.4 suite in its own temporary project. The database tests write and delete test rows. Use only a disposable database. No host ports or host data mounts are needed.
 

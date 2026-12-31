@@ -39,3 +39,7 @@ fishing-items.json
 quest-items.json
 npcs.json
 quests.json
+
+# Local development files
+/tests/
+/tools/
