@@ -6,6 +6,18 @@ EverwardCore is an independent C++23 world server for the preservation of **New 
 
 **In a fresh clone**, you can start an empty world, move entities between regions and reload their saved positions. The default simulation needs no game installation, recordings or Python. Playing through the original client requires a separate launcher, local world data and additional services.
 
+## AI-Assisted Development
+
+EverwardCore is developed with the assistance of AI tools, including OpenAI Codex and Anthropic Claude. These tools are used extensively throughout the project to assist with research, code generation, debugging, documentation, and software architecture.
+
+AI-generated code is not inherently accurate and may contain bugs, incorrect assumptions, or incomplete implementations. Features should be considered experimental unless explicitly verified through testing.
+
+The goal of this project is to preserve New World and provide an open foundation that anyone can study, modify, fork, and improve upon. We believe AI-assisted development can accelerate preservation efforts and make projects of this scale more accessible to independent developers.
+
+Transparency is important to us. We make no attempt to conceal the use of AI in this project and welcome contributions, corrections, and improvements from the community.
+
+**The use of AI does not replace human oversight, accountability, or the need for thorough testing.**
+
 ## Quick start
 
 Run the commands from the repository root. Pick one setup below. Each runs the world for ten seconds, saves it and reads the checkpoint back.
