@@ -1,4 +1,5 @@
 #include "game/Storage.hpp"
+#include "game/ShedTransport.hpp"
 
 #ifdef EVERWARD_WINSQLITE
 #include <winsqlite/winsqlite3.h>
@@ -12,6 +13,7 @@
 #include <memory>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -73,16 +75,143 @@ bool matches(Item const& a, Item const& b) {
 double distance(Vec3 p, Shed const& shed) {
     return std::hypot(p.x - shed.position.x, p.y - shed.position.y);
 }
+
+// SharedDataStrm, coatlicue/newworld_vitaeeterna/regions/*/region.metadata.
+// For each type-4 landmark, join its territory to the type-1 settlement key.
+// Traverse regions by Y then X, retaining landmark order within each region.
+// The siege slice origin, town centre and shed positions are different points.
+struct FortSite {
+    int territory;
+    std::uint32_t visitPoi; // type-1 landmark's settlement POI, not its region
+    std::string_view settlement;
+    Vec3 position;
+};
+constexpr FortSite forts[]{
+    {10,30044,"7b10936eff13ec580000000000000000",{6851.209961,1330.677612,62.924438}},
+    {12,30155,"93bb43756160f2e00000000000000000",{6305.369629,3352.355713,53.653294}},
+    { 6,40186,"2bb560aa58eb88810000000000000000",{8928.185547,3289.110107,70.321953}},
+    { 5,50155,"9bb27bfb3cd932130000000000000000",{10986.032227,2357.097900,46.180897}},
+    { 8,30253,"b325909b3cc6434f0000000000000000",{5902.479492,5428.118164,57.516472}},
+    {17,20333,"9362ff0ee4934f100000000000000000",{4344.523438,4873.730957,120.192154}},
+    { 2,40352,"1b3702b8a5b9b9e20000000000000000",{8913.230469,5783.515137,168.272629}},
+    { 4,40300,"032ca12c446dc5820000000000000000",{8461.228516,4877.272461,180.431091}},
+    {13,50257,"9b39127802edefe40000000000000000",{11017.300781,5906.705078,146.002228}},
+    {15,60241,"ab2fe73ff72d84c00000000000000000",{14046.733398,4820.699219,57.624416}},
+    {16,30434,"9331abf7dae54c770000000000000000",{5805.467285,7387.455566,71.078003}},
+    {11,60353,"63e5ce001ef466680000000000000000",{13694.403320,6314.965332,45.882137}},
+    {14,53010,"ebcae09badaee63b0000000000000000",{11507.563477,8964.926758,418.562653}}
+};
+
+bool isSettlement(std::string_view name) {
+    constexpr std::string_view suffix="_settlement_01";
+    return name.size()>=suffix.size() && std::ranges::equal(name.substr(name.size()-suffix.size()),suffix,
+        [](char a,char b){return (a>='A' && a<='Z' ? a+32 : a)==b;});
+}
 } // namespace
 
-Storage::Storage(std::filesystem::path const& dir) : equipment_(dir / "equipment.json") {
-    auto path = dir / "stations.json";
+static std::string catalog(std::filesystem::path const& path) {
     auto size = std::filesystem::file_size(path);
     require(size && size <= 32*1024*1024,"Invalid station catalog size");
     std::string doc(static_cast<std::size_t>(size),'\0');
     std::ifstream input(path,std::ios::binary);
     if (!input.read(doc.data(),static_cast<std::streamsize>(size)))
         throw std::runtime_error("Cannot read station catalog");
+    return doc;
+}
+
+SettlementPhases::SettlementPhases(std::filesystem::path const& directory) {
+    auto dir=std::filesystem::absolute(directory).lexically_normal();
+    auto path=dir/"settlement-phases.json";
+    if (dir.filename()=="phase9-rules" && !std::filesystem::exists(path))
+        path=(dir/"../../../data/local/geometry/settlement-phases.json").lexically_normal();
+    if (!std::filesystem::exists(path)) return;
+    auto doc=catalog(path);
+    Json parser;
+    parser.query(doc,R"(
+        SELECT json_extract(value,'$.id'),json_extract(value,'$.vertices'),
+               json_extract(?1,'$.format')=1 AND json_type(?1,'$.regions')='array'
+               AND json_type(value,'$.id')='integer' AND json_extract(value,'$.id') BETWEEN 1 AND 65535
+               AND json_type(value,'$.vertices')='array' AND json_array_length(value,'$.vertices')>=3
+        FROM json_each(?1,'$.regions')
+    )",[&](Row row){
+        require(row.valid(2),"Invalid settlement phase");
+        auto [it,unique]=regions_.try_emplace(sqlite3_column_int(row.stmt,0));
+        require(unique,"Duplicate settlement phase");
+        auto& points=it->second;
+        parser.query(row.text(1),R"(
+            SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),type='array' AND json_array_length(value)=2
+            FROM json_each(?1)
+        )",[&](Row p){
+            require(p.valid(2),"Invalid settlement footprint");
+            points.emplace_back(p.coordinate(0),p.coordinate(1));
+        });
+        double area{};
+        auto last=points.back();
+        for (auto point:points) {
+            area+=last.first*point.second-last.second*point.first;
+            last=point;
+        }
+        require(std::isfinite(area) && area!=0,"Empty settlement footprint");
+    });
+    require(!regions_.empty(),"Missing settlement phases");
+}
+
+Shrines::Shrines(std::filesystem::path const& directory) {
+    auto dir=std::filesystem::absolute(directory).lexically_normal();
+    auto path=dir/"respawns.json";
+    if (dir.filename()=="phase9-rules" && !std::filesystem::exists(path))
+        path=(dir/"../../../data/local/geometry/respawns.json").lexically_normal();
+    if (!std::filesystem::exists(path)) return;
+    auto doc=catalog(path);
+    Json parser;
+    parser.query(doc,R"(
+        SELECT json_extract(value,'$.id'),json_extract(value,'$.x'),json_extract(value,'$.y'),json_extract(value,'$.z'),
+               json_extract(?1,'$.format')=1 AND json_type(?1,'$.points')='array'
+               AND json_type(value,'$.id')='integer' AND json_extract(value,'$.id')>0
+        FROM json_each(?1,'$.points')
+    )",[&](Row row){
+        require(row.valid(4),"Invalid respawn point");
+        places_.push_back({static_cast<std::uint64_t>(sqlite3_column_int64(row.stmt,0)),
+                           {row.coordinate(1),row.coordinate(2),row.coordinate(3)}});
+    });
+}
+
+Shrines::Place const* Shrines::nearest(Vec3 p,double reach) const {
+    auto away=[&](Place const& place){ return std::hypot(place.position.x-p.x,place.position.y-p.y); };
+    auto it=std::ranges::min_element(places_,{},away);
+    return it!=places_.end() && away(*it)<=reach ? &*it : nullptr;
+}
+
+Shrines::Place const* Shrines::at(std::uint64_t id) const {
+    auto it=std::ranges::find(places_,id,&Place::id);
+    return it==places_.end() ? nullptr : &*it;
+}
+
+std::uint32_t SettlementPhases::at(Vec3 p) const {
+    std::uint32_t found{};
+    for (auto const& [id,points]:regions_) {
+        bool inside=false;
+        auto [ax,ay]=points.back();
+        for (auto [bx,by]:points) {
+            if (p.x>=std::min(ax,bx) && p.x<=std::max(ax,bx) &&
+                p.y>=std::min(ay,by) && p.y<=std::max(ay,by) &&
+                std::abs((bx-ax)*(p.y-ay)-(by-ay)*(p.x-ax))<1e-9) {
+                inside=true;
+                break;
+            }
+            if ((ay>p.y)!=(by>p.y) && p.x<(bx-ax)*(p.y-ay)/(by-ay)+ax) inside=!inside;
+            ax=bx;
+            ay=by;
+        }
+        if (!inside) continue;
+        if (found) return 0; // No verified tie-breaker for overlapping zones.
+        found=id;
+    }
+    return found;
+}
+
+Storage::Storage(std::filesystem::path const& dir) : equipment_(dir / "equipment.json") {
+    auto doc=catalog(dir/"stations.json");
     Json parser;
     parser.query(doc,R"(
         SELECT json_type(?1,'$.format')='integer' AND json_extract(?1,'$.format')=1
@@ -112,6 +241,71 @@ Storage::Storage(std::filesystem::path const& dir) : equipment_(dir / "equipment
         require(r.valid(4),"Invalid storage shed");
         sheds_.push_back({key,name(key),{r.coordinate(1),r.coordinate(2),r.coordinate(3)}});
     });
+
+    // A town's streaming POI, its display territory and the shed actor are
+    // different identities. Join the installed marker export by actor and
+    // check every physical site before publishing a destination directory.
+    auto path=dir/"storage-destinations.json";
+    if (!std::filesystem::exists(path)) return;
+    auto directory=catalog(path);
+    std::set<int> ids;
+    parser.query(directory,R"(
+        SELECT json_extract(value,'$.key'),json_extract(value,'$.name'),json_extract(value,'$.territory'),
+               json_type(?1)='array' AND type='object' AND json_type(value,'$.territory')='integer'
+               AND json_extract(value,'$.territory') BETWEEN 1 AND 65535
+               AND json_type(value,'$.sheds')='array' AND json_array_length(value,'$.sheds')>0
+               AND NOT EXISTS (SELECT key FROM json_each(d.value) GROUP BY key HAVING count(*)>1)
+        FROM json_each(?1) d
+    )",[&](Row r){
+        auto key=r.text(0), label=r.text(1);
+        int id=sqlite3_column_int(r.stmt,2);
+        require(r.valid(3) && names_.contains(key) && ids.insert(id).second &&
+                label.size()>1 && label.size()<=128 && label.front()=='@' &&
+                label.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_",1)==label.npos &&
+                destinations_.emplace(key,Destination{id,label}).second,"Invalid storage destination");
+    });
+    auto remaining=sheds_;
+    parser.query(directory,R"(
+        SELECT json_extract(d.value,'$.key'),json_extract(p.value,'$[0]'),json_extract(p.value,'$[1]'),
+               json_extract(p.value,'$[2]'),p.type='array' AND json_array_length(p.value)=3
+        FROM json_each(?1) d,json_each(d.value,'$.sheds') p
+    )",[&](Row r){
+        auto key=r.text(0);
+        Vec3 p{r.coordinate(1),r.coordinate(2),r.coordinate(3)};
+        // stations.json rounds the source coordinates to the nearest mm.
+        auto it=std::ranges::find_if(remaining,[&](Shed const& s) {
+            return s.key==key && std::abs(s.position.x-p.x)<=0.000501 &&
+                std::abs(s.position.y-p.y)<=0.000501 && std::abs(s.position.z-p.z)<=0.000501;
+        });
+        require(r.valid(4) && it!=remaining.end(),"Storage destination site mismatch");
+        remaining.erase(it);
+    });
+    require(remaining.empty() && !destinations_.empty(),"Incomplete storage destination directory");
+
+    // The type-22 outpost in region metadata has no type-12 shed. The
+    // selector still sends its actor ID, even though the physical-site
+    // export (and the proximity index above) deliberately exclude it.
+    const std::string village="eba8eb63621a4a2f0000000000000000";
+    if (auto it=names_.find(village); it!=names_.end() && it->second=="@ui_poi_abandoned_village_40062" &&
+        !destinations_.contains(village) && !ids.contains(40062))
+        destinations_.emplace(village,Destination{40062,it->second,false});
+
+    // A custom catalog may reuse a territory ID for another town. Keep the
+    // claim, but only attach the installed fort if both identifiers match.
+    std::map<int,std::string_view> towns;
+    for (auto& [key,place]:destinations_) {
+        if (isSettlement(name(key))) towns.emplace(place.territory,key);
+        else if (place.physical && place.territory>=10000)
+            place.visitPoi=static_cast<std::uint32_t>(place.territory); // outpost label is the POI
+    }
+    for (auto const& site:forts) {
+        auto it=towns.find(site.territory);
+        if (it==towns.end() || it->second!=site.settlement) continue;
+        destinations_.at(std::string(site.settlement)).visitPoi=site.visitPoi;
+        claims_.push_back({site.territory,site.position});
+        towns.erase(it);
+    }
+    for (auto const& town:towns) claims_.push_back({town.first,std::nullopt});
 }
 
 std::string const& Storage::name(std::string const& key) const {
@@ -187,9 +381,9 @@ void Storage::read(Character& c, std::string const& doc) const {
     c.storage.swap(next.storage);
 }
 
-void Storage::move(Character& c, Vec3 p, std::string const& key, int slot, int count,
+void Storage::move(Character& c, Vec3 p, std::string const& physical,std::string const& key, int slot, int count,
                    std::string const& expected, bool deposit) const {
-    require(std::ranges::any_of(nearby(p),[&](Shed const& s){return s.key == key;}),"Storage out of reach");
+    require(std::ranges::any_of(nearby(p),[&](Shed const& s){return s.key == physical;}),"Storage out of reach");
     validate(c);
     Character next = c;
     auto& storage = next.storage[key];
@@ -232,11 +426,21 @@ void Storage::move(Character& c, Vec3 p, std::string const& key, int slot, int c
 }
 
 void Storage::deposit(Character& c, Vec3 p, std::string const& key, int slot, int count, std::string const& id) const {
-    move(c,p,key,slot,count,id,true);
+    move(c,p,key,key,slot,count,id,true);
 }
 
 void Storage::withdraw(Character& c, Vec3 p, std::string const& key, int slot, int count, std::string const& id) const {
-    move(c,p,key,slot,count,id,false);
+    move(c,p,key,key,slot,count,id,false);
+}
+
+void Storage::transfer(Character& c,Vec3 p,ShedTransport const& session,bool deposit,
+                       int slot,int count,std::string const& expected) const {
+    require(session.canTransfer() && session.belongsTo(c),"Inactive storage selection");
+    if (session.physical()!=session.shown()) {
+        auto town=destinations_.find(session.shown());
+        require(town!=destinations_.end() && town->second.physical,"Inaccessible destination");
+    }
+    move(c,p,session.physical(),session.shown(),slot,count,expected,deposit);
 }
 
 } // namespace everward

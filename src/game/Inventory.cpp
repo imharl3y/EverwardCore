@@ -1,4 +1,7 @@
 #include "game/Inventory.hpp"
+#ifdef EVERWARD_NATIVE_TRANSPORT
+#include "game/NativePerks.hpp"
+#endif
 
 #ifdef EVERWARD_WINSQLITE
 #include <winsqlite/winsqlite3.h>
@@ -290,6 +293,121 @@ EquipmentRules::EquipmentRules(std::filesystem::path const& file) {
     });
 }
 
+int EquipmentRules::durabilityLimit(Item const& item) const {
+    auto it=rules_.find(item.definition);
+    if (it==rules_.end()) return item.durability;
+    auto const& rule=it->second;
+    // Legacy gear with no durability field uses the host's unset convention.
+    // Gathering tools and fishing poles, however, can be broken in the
+    // simulation. Advertise their limit even when the remaining amount is 0.
+    if (!item.durability && !rule.slots[33] && !rule.slots[34] && !rule.slots[35] &&
+        !rule.slots[36] && !rule.slots[37]) return 0;
+    return std::max(item.durability,rule.durability);
+}
+
+// Current master-item indices joined to ItemStatsRef and the armor table's
+// Encumbrance and EncumbrancePerGS fields, as in server/carry.py. Only rows
+// that the loaded equipment catalog accepts in a bag slot can contribute.
+std::uint32_t EquipmentRules::carryBonus(Inventory const& inventory) const {
+    std::uint64_t total{};
+    for (int slot=30;slot<=32;++slot) {
+        auto it=inventory.worn.find(slot);
+        if (it==inventory.worn.end()) continue;
+        auto const& bag=it->second;
+        auto rule=rules_.find(bag.definition);
+        if (rule==rules_.end() || !rule->second.slots[slot]) continue;
+        auto extra=static_cast<std::uint64_t>(std::max(0,bag.score-500));
+        switch (bag.definition) {
+        case 5579: total+=500; break;                                         // BagAT1
+        case 5580: case 39247: case 39297: total+=1000+2*extra; break;         // BagAT2
+        case 5581: total+=1500+3*extra; break;                                 // BagAT3
+        case 1480: case 5582: total+=2250+4*extra; break;                      // BagAT4
+        case 5583: case 5593: case 5620: case 39525: case 39563: case 39694:
+            total+=3000+6*extra; break;                                        // BagAT5
+        case 5584: case 33269: total+=1250+2*extra; break;                     // BagBT2
+        case 5585: case 33270: case 38896: total+=1750+3*extra; break;         // BagBT3
+        case 5586: case 33271: total+=2500+4*extra; break;                     // BagBT4
+        case 5077: case 5587: case 29066: case 33272: total+=3500+6*extra; break; // BagBT5
+        default: continue;
+        }
+        // PerkID_Bags_WeightAdd, Affix_Bags_WeightAdd. Truncate each
+        // individual effect before adding the next one.
+        for (int perk:bag.perks) if (perk==1570)
+            total+=static_cast<std::uint32_t>(500*(1+std::max(0,bag.score-100)*1.8181818181818182E-3));
+    }
+    require(std::in_range<std::uint32_t>(total),"Inventory bonus exceeds client range");
+    return static_cast<std::uint32_t>(total);
+}
+
+// Imported items with *both* durability fields unset use catalog condition
+// for presentation (player_entity.item). An explicit maximum and zero
+// remainder means broken. Never infer this state from a zero counter alone.
+void EquipmentRules::markUnsetCondition(Inventory& inv,std::string const& source) const {
+    if (source.empty()) return;
+    std::set<std::pair<std::string,int>> unset;
+    Json{}.rows(source,R"sql(
+        WITH rows(value) AS (SELECT value FROM json_each(?1,'$.owned') UNION ALL
+                             SELECT value FROM json_each(?1,'$.bag'))
+        SELECT json_extract(value,'$.instance'),json_extract(value,'$.f20') FROM rows
+        WHERE json_extract(value,'$.top')=1 AND json_extract(value,'$.e8001')=0
+          AND json_extract(value,'$.v[0]')=0
+          AND json_type(value,'$.instance')='text' AND json_type(value,'$.f20')='integer'
+    )sql",[&](Row r){ unset.emplace(r.text(0),r.integer(1)); });
+    for (auto slots:{&inv.worn,&inv.bag,&inv.reserve}) for (auto& [slot,item]:*slots) {
+        auto rule=rules_.find(item.definition);
+        item.unsetCondition=item.count==1 && !item.durability && rule!=rules_.end() && rule->second.stack==1 &&
+            rule->second.durability && !durabilityLimit(item) && unset.contains({item.instance,item.definition});
+    }
+}
+
+std::array<int,5> EquipmentRules::visiblePerks(Item const& item) const {
+    auto perks=item.perks;
+#ifdef EVERWARD_NATIVE_TRANSPORT
+    // Use the definition even for bags and sheds, where the container slot
+    // has no relation to the equipment class. Never rewrite the saved roll.
+    auto eligible=slots(item.definition);
+    for (int slot:{0,1,2,3,4,5,6,7,24,25}) if (eligible.test(slot)) {
+        for (auto& id:perks) id=NativePerks::resolve(id,slot);
+        break;
+    }
+#endif
+    return perks;
+}
+
+std::pair<int,int> EquipmentRules::condition(Item const& item) const {
+    auto limit=durabilityLimit(item);
+    if (!limit && !item.durability) {
+        auto rule=rules_.find(item.definition);
+        if (rule!=rules_.end()) return {rule->second.durability,item.unsetCondition ? rule->second.durability : 0};
+    }
+    return {limit,item.durability};
+}
+
+// player_entity.item treats an absent maximum as a new item. Only apply
+// this convention to exact tool instances from the original import.
+bool EquipmentRules::initializeLegacyTools(Inventory& inventory, std::string const& source) const {
+    if (source.empty() || inventory.worn.empty()) return false;
+    std::map<std::string,int> unset;
+    Json parser;
+    parser.rows(source, R"sql(
+        SELECT json_extract(value,'$.instance'),json_extract(value,'$.f20')
+        FROM json_each(?1,'$.owned')
+        WHERE json_extract(value,'$.top')=1 AND json_extract(value,'$.e8001')=0
+          AND json_extract(value,'$.v[0]')=0
+    )sql", [&](Row row){ unset.emplace(row.text(0),row.integer(1)); });
+    bool changed=false;
+    for (auto& [slot,item]:inventory.worn) {
+        if (slot<33 || slot>36 || item.durability || item.count!=1) continue;
+        auto match=unset.find(item.instance);
+        auto rule=rules_.find(item.definition);
+        if (match==unset.end() || match->second!=item.definition || rule==rules_.end() ||
+            !rule->second.slots.test(static_cast<std::size_t>(slot)) || !rule->second.durability) continue;
+        item.durability=rule->second.durability;
+        changed=true;
+    }
+    return changed;
+}
+
 void EquipmentRules::validate(Inventory const& inv) const {
     validateInventory(inv);
     std::set<int> artifacts;
@@ -302,6 +420,11 @@ void EquipmentRules::validate(Inventory const& inv) const {
             auto const& r = rule->second;
             require(item.count <= r.stack, "Stack limit exceeded");
             if (!worn) continue;
+            if (r.slots.none()) {
+                auto original=importedWorn_.find(item.instance);
+                if (original!=importedWorn_.end() && original->second==std::pair{item.definition,pos})
+                    continue;
+            }
             require(r.slots.test(static_cast<std::size_t>(pos)), "Item does not fit that slot");
             if (r.artifact)
                 require(artifacts.insert(artifactKind(pos)).second, "Another artifact of this kind is worn");
@@ -372,13 +495,34 @@ void EquipmentRules::move(Inventory& inv, int from, int to, int count, std::stri
     publish(inv, std::move(next));
 }
 
-void EquipmentRules::grant(Inventory& inv, int definition, int count) const {
+void EquipmentRules::addStackRules(std::map<int,std::pair<int,int>> const& missing,
+                                   std::map<std::int64_t,Character> const& loaded) {
+    for (auto const& [id,values]:missing) {
+        auto [cap,durability]=values;
+        require(id>0 && id<=maxDefinition && cap>0 && cap<=maxCount &&
+                durability>=0 && durability<=maxDurability,"Invalid supplemental item");
+        require(!stack(id) || stack(id)==cap,"Conflicting supplemental stack size");
+    }
+    // An import can already be wearing items absent from equipment.json
+    // (e.g. mount gear). A stack limit does not describe equip permissions.
+    // Preserve only the original placement. Repeated catalog loads cannot
+    // authorize another instance or slot once a definition is known.
+    for (auto const& [id,c]:loaded)
+        for (auto const& [slot,item]:c.inventory.worn)
+            if (!rules_.contains(item.definition) && missing.contains(item.definition))
+                importedWorn_.try_emplace(item.instance,item.definition,slot);
+    for (auto const& [id,values]:missing)
+        rules_.try_emplace(id,Rule{{},values.first,values.second,false,false});
+}
+
+void EquipmentRules::grant(Inventory& inv, int definition, int count,bool bound) const {
     validate(inv);
     auto rule = rules_.find(definition);
     require(rule != rules_.end(), "Unknown item definition");
     require(count > 0 && count <= maxCount, "Invalid grant count");
     int cap = rule->second.stack;
     Item added{"", definition, 0, rule->second.durability};
+    if (bound) added.flags|=1;
     auto next = inv;
     for (auto& [slot, item] : next.bag) {
         if (!count) break;

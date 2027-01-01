@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -131,9 +133,9 @@ void World::relocate(Entity& entity, Point destination) {
     entity.z = destination.z;
 }
 
-void World::move(std::int64_t id, double x, double y, double z) {
+void World::move(std::int64_t id, double x, double y, double z, Stature const& stature) {
     if (map_) {
-        auto state = map_->place({x, y, z});
+        auto state = map_->place({x, y, z},stature);
         relocate(entities_.at(id), {x, y, state.feet.z});
         bodies_.at(id) = state;
         return;
@@ -145,6 +147,11 @@ void World::move(std::int64_t id, double x, double y, double z) {
 Kinematics const& World::body(std::int64_t id) const {
     if (!map_) throw std::logic_error("Configure terrain to use character physics");
     return bodies_.at(id);
+}
+
+void World::followHeight(std::int64_t id,double z) {
+    if (!std::isfinite(z)) throw std::invalid_argument("Invalid height");
+    bodies_.at(id).followHeight=z;
 }
 
 void World::walk(std::int64_t id, double vx, double vy, bool jump) {
@@ -200,14 +207,24 @@ std::vector<Entity> World::nearby(double x, double y, double z, double radius) c
     Region lo{bound(x - radius), bound(y - radius)};
     Region hi{bound(x + radius), bound(y + radius)};
     std::vector<Entity> result;
-    for (auto it = regions_.lower_bound(lo); it != regions_.end() && it->first <= hi; ++it) {
-        if (it->first.y < lo.y || it->first.y > hi.y)
+    for (auto it = regions_.lower_bound(lo); it != regions_.end() && it->first <= hi;) {
+        // Regions are ordered by (x,y). Skip out-of-range runs in a column
+        // without walking its entire population or probing empty columns.
+        if (it->first.y < lo.y) {
+            it = regions_.lower_bound({it->first.x,lo.y});
             continue;
+        }
+        if (it->first.y > hi.y) {
+            // The loop guard implies x < hi.x here, even at INT32_MAX.
+            it = regions_.lower_bound({it->first.x+1,lo.y});
+            continue;
+        }
         for (auto id : it->second) {
             auto const& e = entities_.at(id);
             if (std::hypot(e.x - x, e.y - y, e.z - z) <= radius)
                 result.push_back(e);
         }
+        ++it;
     }
     std::ranges::sort(result, {}, &Entity::id);
     return result;
@@ -225,6 +242,49 @@ void World::restore(std::uint64_t tick, std::vector<Entity> entities) {
     *this = std::move(replacement);
 }
 
+bool World::setStructureActive(std::int64_t instance,bool active) {
+    auto scene=map_?map_->scene():nullptr;
+    if (!scene) return false;
+    if (active) {
+        for (auto const& [id,state]:bodies_)
+            if (scene->structureOverlaps(instance,state.feet)) return false;
+    }
+    return scene->setStructureActive(instance,active);
+}
+
+void World::dropCamp(std::int64_t owner) {
+    if (auto scene=map_ ? map_->scene() : nullptr) scene->dropCamp(owner);
+}
+
+bool World::setCamp(std::int64_t owner,int tier,Vec3 at,double turn) {
+    auto scene=map_?map_->scene():nullptr;
+    if (!scene || !scene->setCamp(owner,tier,at,turn)) return false;
+    auto fits=[&](Vec3 p,Stature const& stature)->std::optional<Kinematics> {
+        try {
+            auto body=map_->place(p,stature);
+            if (body.feet.z-p.z<=.01) return body;
+        } catch (std::invalid_argument const&) {}
+        return {};
+    };
+    for (auto& [id,body]:bodies_) {
+        auto from=body.feet;
+        if (std::hypot(from.x-at.x,from.y-at.y)>6 || std::abs(from.z-at.z)>4 || fits(from,body.stature)) continue;
+        std::optional<Kinematics> room;
+        for (double up=.02;up<=.5 && !room;up+=.02) room=fits({from.x,from.y,from.z+up},body.stature);
+        // In the middle of a tent or fire: the nearest place out of it.
+        for (double side=.25;side<=4 && !room;side+=.25) for (int i=0;i<16 && !room;++i) {
+            double a=i*std::numbers::pi/8;
+            for (double up:{0.,.1,.2,.3}) if (!room)
+                room=fits({from.x+side*std::cos(a),from.y+side*std::sin(a),from.z+up},body.stature);
+        }
+        if (!room) continue;
+        room->velocity=body.velocity;
+        relocate(entities_.at(id),{room->feet.x,room->feet.y,room->feet.z});
+        body=*room;
+    }
+    return true;
+}
+
 void World::simulate(std::uint64_t steps) {
     if (steps > maxTick - tick_)
         throw std::overflow_error("World tick overflow");
@@ -233,12 +293,25 @@ void World::simulate(std::uint64_t steps) {
         // Publish only after every moving body finishes the full catch-up.
         // Invalid inputs or a failed asset read leave the clock and grid intact.
         std::vector<std::pair<std::int64_t, Kinematics>> changes;
+        auto revision=map_->scene()?map_->scene()->revision():0;
         for (auto const& [id, state] : bodies_) {
-            if (state.grounded && state.velocity == Vec3{} && !state.blocked && !state.ceiling)
-                continue;
+            // Removing a deck or stump can remove the last support beneath
+            // an idle player. Recheck once on the next simulation tick.
+            if (revision==collisionRevision_ && state.grounded && !state.followHeight && state.velocity == Vec3{} &&
+                !state.blocked && !state.ceiling) {
+                auto contact=map_->water(state.feet,state.stature);
+                if (!contact.swimming && (!contact.wet || contact.flow==Vec3{})) continue;
+            }
             auto next = state;
-            for (std::uint64_t i = 0; i < steps; ++i)
-                next = map_->advance(next);
+            try {
+                for (std::uint64_t i = 0; i < steps; ++i)
+                    next = map_->advance(next);
+            } catch (SolidOverlap const&) {
+                // A wedged capsule cannot sweep out of its starting solid.
+                // Leave it unsaveable for recovery on this tick. Other
+                // collision/asset errors still abort the step atomically.
+                next={next.feet,{},false,true,false};
+            }
             (void)regionAt(next.feet.x, next.feet.y);
             checkHeight(next.feet.z);
             changes.emplace_back(id, next);
@@ -247,6 +320,7 @@ void World::simulate(std::uint64_t steps) {
             relocate(entities_.at(id), {next.feet.x, next.feet.y, next.feet.z});
             bodies_.at(id) = next;
         }
+        collisionRevision_=revision;
         tick_ += steps;
         return;
     }

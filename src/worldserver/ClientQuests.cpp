@@ -1,6 +1,15 @@
 #include "worldserver/ClientQuests.hpp"
+#include "game/BundledContent.hpp"
 #include "worldserver/Gateway.hpp"
 #include "worldserver/QuestCommands.hpp"
+#include "game/NativeJournal.hpp"
+#ifdef EVERWARD_NATIVE_TRANSPORT
+#include "game/WorldEntry.hpp"
+#include "worldserver/NativeSpeaker.hpp"
+#include "game/ShedStream.hpp"
+#include <cmath>
+#include <iostream>
+#endif
 
 #ifdef EVERWARD_WINSQLITE
 #include <winsqlite/winsqlite3.h>
@@ -70,29 +79,10 @@ std::string numbers(auto const& values) {
 // Local objective task states are post-order. Rebuild container completion
 // and propagate the reversible inventory state (3) up the same child tree.
 std::vector<std::string> rows(Quests const& journal, Character const& c, Key key, Id instance) {
-    auto& tasks=journal.rules().quests.at(key).tasks;
-    std::vector<int> states(tasks.size(),1),counts(tasks.size());
-    for (auto step : journal.steps(c,key)) {
-        auto& type=tasks.at(step.index).type;
-        bool items=type=="taskhaveitems" || type=="taskhaveandreturnitems" ||
-                   type=="taskgatheritems" || type=="taskgatherandreturnitems" || type=="taskrequiregatheritems";
-        counts[step.index]=step.count;
-        if (step.done) states[step.index]=items ? 3 : 2;
-    }
     std::vector<std::string> result;
-    for (std::size_t i=0;i<tasks.size();++i) {
-        auto& task=tasks[i];
-        bool reversible=false;
-        for (int child : task.children) {
-            if (states[child]>1) ++counts[i];
-            if (states[child]==3) reversible=true;
-        }
-        if (!counts[i]) continue;
-        if (!task.children.empty() && (task.type=="partialtaskcontainer" ||
-            static_cast<std::size_t>(counts[i])==task.children.size())) states[i]=reversible ? 3 : 2;
-        result.push_back("["+to_string(instance)+","+to_string(i)+","+to_string(tradeKey(task.id))+","+
-                         to_string(counts[i])+","+to_string(states[i])+"]");
-    }
+    for (auto const& row:NativeJournal::tasks(journal,c,key,instance))
+        result.push_back("["+to_string(instance)+","+to_string(row.index)+","+to_string(row.key)+","+
+                         to_string(row.count)+","+to_string(row.state)+"]");
     return result;
 }
 auto raw=[](std::string const& s){ return s; };
@@ -140,7 +130,7 @@ void ClientQuests::refresh(Gateway& engine) {
     }
     std::vector<int> achievements;
     for (auto& [index,name] : journal.rules().achievements)
-        if (q.achievements.contains(name)) achievements.push_back(index);
+        if (BundledContent::unlocked(q.achievements,name)) achievements.push_back(index);
     fields_=R"(,"objectives":{"tracked":)"+array(q.pinned,[&](Key key){return to_string(instances_.at(key));})+
         R"(,"active":)"+array(active,raw)+R"(,"tasks":)"+array(tasks,raw)+
         R"(,"achievements":)"+numbers(achievements)+R"(,"turned":)"+array(turned_,raw)+
@@ -247,4 +237,205 @@ std::optional<std::string> ClientQuests::order(sqlite3* db, Gateway& engine, std
     } catch (std::invalid_argument const&) { return {}; }
       catch (std::out_of_range const&) { return {}; }
 }
+#ifdef EVERWARD_NATIVE_TRANSPORT
+bool ClientQuests::held(std::optional<Commit> const& commit) {
+    if (speakerKey_ && speakerKey_!=commit) {
+        speakerKey_.reset();
+        speaker_.clear();
+        topics_.clear();
+        return true;
+    }
+    return false;
+}
+
+bool ClientQuests::cancel(std::span<std::uint8_t const> args) {
+    return speakerKey_ && std::ranges::equal(*speakerKey_,args) && held({});
+}
+
+bool ClientQuests::npc(sqlite3* db,Gateway& e,NativeInteraction const& a) {
+    held({});
+    if (!e.quests || a.kind!=63 || a.label.size()>512) return false;
+    auto pos=e.world.body(e.id).feet;
+    auto match=NativeSpeaker::resolve(e.quests->dialogue(),pos,a);
+    if (match.npc.empty()) {
+        std::cerr<<"Native NPC match refused tick="<<e.world.tick();
+        match.report(std::cerr,pos,a);
+        std::cerr<<'\n';
+        return false;
+    }
+    speaker_=match.npc;
+    std::ostringstream query;
+    query<<R"({"action":"talk","npc":)"<<std::quoted(speaker_)<<"}";
+    bool ok=order(db,e,"object",query.str()).has_value();
+    if (ok) speakerKey_=a.key;
+    else speaker_.clear();
+    e.metrics.note("npc",ok);
+    std::cerr<<"Native NPC conversation "<<(ok ? "accepted" : "refused")<<" npc="<<match.npc
+             <<" tick="<<e.world.tick()<<'\n';
+    return ok;
+}
+
+bool ClientQuests::receive(sqlite3* db,Gateway& e,unsigned type,std::span<std::uint8_t const> args,
+                           std::uint64_t entity,std::uint64_t target,bool& rejectedConversation) {
+    rejectedConversation=false;
+    bool conversation=type==3772 || type==794 || type==3158 || type==5397;
+    if (!conversation && type!=2709 && type!=1458 && type!=3836) return false;
+    auto offset=conversation ? 0x1c116d259b43203dULL : 0x588a5c029aec02acULL;
+    if (!e.quests || target!=entity+offset) return false;
+    auto& c=e.state.profiles.at(e.id);
+    auto& journal=e.quests->journal();
+    auto number=[](std::span<std::uint8_t const> v) {
+        std::uint64_t result{};
+        for (auto b:v) result=(result<<8)|b;
+        return result;
+    };
+    auto vector=[&](std::size_t width,std::size_t limit) {
+        // Each supported vector is bounded below the multi-byte VLQ range.
+        require(!args.empty() && args.front()<=limit && args.size()==1+args.front()*width);
+        std::vector<std::uint64_t> values;
+        for (std::size_t i=1;i<args.size();i+=width) values.push_back(number(args.subspan(i,width)));
+        return values;
+    };
+    auto apply=[&](std::string const& request){return order(db,e,"object",request).has_value();};
+    auto handle=[&]() -> bool {
+        if (type==2709) {
+            auto flags=vector(1,64);
+            if (flags.empty() || std::ranges::equal(flags,c.quests.autopin)) return true;
+            return apply(R"({"action":"autopin","flags":)"+numbers(flags)+"}");
+        }
+        if (type==1458) {
+            auto ids=vector(8,8);
+            // Login sends an empty tracked list before it receives the journal.
+            if (!std::exchange(pinRequest_,true) && ids.empty()) return true;
+            if (std::set<std::uint64_t>(ids.begin(),ids.end()).size()!=ids.size()) return false;
+            return apply(R"({"action":"pin","ids":)"+numbers(ids)+"}");
+        }
+        if (type==3836)
+            return args.size()==8 && apply(R"({"action":"abandon","instance":)"+to_string(number(args))+"}");
+        if (!speakerKey_) return false;
+        auto const& dialogue=e.quests->dialogue();
+        auto pos=e.world.body(e.id).feet;
+        (void)dialogue.require(pos,speaker_);
+        if (type==3158) {
+            if (args.size()!=4 || topics_.size()>=64) return false;
+            topics_.insert(static_cast<Key>(number(args)));
+            return true;
+        }
+        if (type==5397) {
+            auto ids=vector(4,64);
+            e.combat.requireAlive(e.id);
+            e.combat.encounters().requireParticipant(e.id);
+            e.trades.requireIdle(e.id);
+            auto next=c;
+            auto pending=topics_;
+            for (auto id:ids) {
+                if (!pending.erase(static_cast<Key>(id))) continue;
+                auto menu=dialogue.view(next,e.combat.level(e.id),journal,pos,speaker_);
+                auto match=std::ranges::find_if(menu.topics,[&](auto const& t){return tradeKey(t.id)==id;});
+                std::string topic;
+                if (match!=menu.topics.end())
+                    topic=dialogue.choose(next,e.combat.level(e.id),journal,pos,speaker_,match->id).id;
+                // A known topic hidden by level or dialogue gates cannot be
+                // reintroduced by a quest task referencing the same topic.
+                else if (!dialogue.definesTopic(speaker_,static_cast<Key>(id)))
+                    for (auto const& [key,progress]:next.quests.active)
+                    for (auto step:journal.steps(next,key)) {
+                        auto const& t=journal.rules().quests.at(key).tasks.at(step.index);
+                        if (!step.done && t.type=="taskconversationtopic" && t.name==speaker_ &&
+                            tradeKey(t.topic)==id) topic=t.topic;
+                    }
+                if (!topic.empty()) journal.talk(next,speaker_,topic);
+            }
+            journal.validate(next);
+            c=std::move(next);
+            topics_=std::move(pending);
+            return true;
+        }
+        if (args.size()!=4) return false;
+        Key id=static_cast<Key>(number(args));
+        std::ostringstream query;
+        query<<R"({"action":")"<<(type==3772 ? "accept" : "complete")<<R"(","id":)"<<id
+             <<R"(,"npc":)"<<std::quoted(speaker_)<<"}";
+        if (type==3772) return apply(query.str());
+        if (!turnIn_.empty() || !c.quests.active.contains(id)) return false;
+        for (auto const& [key,progress]:c.quests.active) instance(key);
+        auto finalTasks=NativeJournal::encode(journal,c,instances_,sequence_+1,id);
+        if (!apply(query.str())) return false;
+        ++sequence_;
+        turnIn_=std::move(finalTasks);
+        return true;
+    };
+    bool ok=false;
+    try { ok=handle(); }
+    catch (std::invalid_argument const&) {}
+    catch (std::out_of_range const&) {}
+    // Startup resends autopin preferences even on characters with no quests.
+    // They are not a journal action by the player.
+    if (type!=2709) e.metrics.note("objective",ok);
+    if (!ok || type!=2709) {
+        std::cerr<<"Native objective request="<<type<<(ok ? " accepted" : " refused");
+        if (type==3772 || type==794) {
+            std::cerr<<" npc="<<(speaker_.empty() ? "none" : speaker_)<<" bytes="<<args.size();
+            if (args.size()==4) {
+                auto key=static_cast<Key>(number(args));
+                std::cerr<<" objective="<<key<<" in-catalog="<<journal.rules().quests.contains(key);
+                if (auto it=journal.rules().quests.find(key);it!=journal.rules().quests.end())
+                    std::cerr<<" name="<<it->second.id;
+                if (!ok && type==3772) {
+                    auto why=journal.blocker(c,key,speaker_);
+                    if (why.empty() && !e.quests->dialogue().placed(journal.rules().quests.at(key).destination))
+                        why="unplaced-turn-in";
+                    std::cerr<<" reason="<<(why.empty() ? "dialogue-or-transaction" : why);
+                }
+            }
+            rejectedConversation=!ok;
+        }
+        std::cerr<<'\n';
+    }
+    return true;
+}
+
+void ClientQuests::publish(Gateway& e,WorldUpdates& changes,WorldEntry& entry,ShedStream& stream) {
+    if (!e.quests) return;
+    auto const& c=e.state.profiles.at(e.id);
+    auto const& q=c.quests;
+    auto const& journal=e.quests->journal();
+    if (xp_>=0 && (xp_!=c.xp || rested_!=c.rested)) {
+        auto level=e.combat.level(e.id);
+        NativeJournal out;
+        out.number(70); out.number(899);
+        if (level!=level_) { out.fixed(3); out.fixed(1); out.fixed(level-1,4); }
+        else out.fixed(2);
+        out.fixed(3); out.fixed(c.xp,4); out.fixed(c.rested,4);
+        changes.set(1,70,std::move(out.data));
+        level_=level;
+    }
+    if (xp_<0) level_=e.combat.level(e.id);
+    xp_=c.xp; rested_=c.rested;
+    if (!turnIn_.empty()) {
+        changes.set(1,22,std::exchange(turnIn_,{}));
+        followUp_=e.world.tick()+2;
+        return;
+    }
+    if (e.world.tick()<followUp_ || (sent_ && *sent_==q)) return;
+    if (sent_ && (q.achievements!=sent_->achievements || q.completed!=sent_->completed)) {
+        std::vector<int> earned,revoked;
+        for (auto const& [index,key]:journal.rules().achievements) {
+            bool was=sent_->achievements.contains(key),now=q.achievements.contains(key);
+            if (was!=now) (now ? earned : revoked).push_back(index);
+        }
+        entry.progressUpdate(stream,c,earned,revoked);
+    }
+    if (!sent_ ? !q.active.empty() : (q.active!=sent_->active || q.pinned!=sent_->pinned || followUp_)) {
+        std::erase_if(instances_,[&](auto const& pair){return !q.active.contains(pair.first);});
+        for (auto const& [key,progress]:q.active) instance(key);
+        auto packet=NativeJournal::encode(journal,c,instances_,++sequence_);
+        std::cerr<<"Native objective journal active="<<q.active.size()<<" pinned="<<q.pinned.size()
+                 <<" bytes="<<packet.size()<<'\n';
+        changes.set(1,22,std::move(packet));
+    }
+    followUp_=0;
+    sent_=q;
+}
+#endif
 } // namespace everward

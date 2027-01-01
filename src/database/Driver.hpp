@@ -6,6 +6,14 @@
 
 namespace everward::db {
 
+// Workers borrowing a MySQL connection require their own client thread state.
+struct MySqlThread {
+    MySqlThread();
+    ~MySqlThread();
+    MySqlThread(MySqlThread const&) = delete;
+    MySqlThread& operator=(MySqlThread const&) = delete;
+};
+
 using Value = std::variant<std::int64_t, double, std::string>;
 using Row = std::vector<Value>;
 using Rows = std::vector<Row>;
@@ -23,6 +31,9 @@ struct Driver {
     virtual std::unique_ptr<Statement> prepare(char const* sql) = 0;
     virtual void verifyOwnership() = 0;
     virtual bool mysql() const = 0;
+    virtual bool hasExtensions() {
+        return !query("SELECT name FROM sqlite_master WHERE type='table' AND name='everward_extensions'").empty();
+    }
     virtual void checkpoint(std::int64_t, std::int64_t, std::int64_t) {}
 };
 

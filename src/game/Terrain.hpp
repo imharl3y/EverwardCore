@@ -22,6 +22,7 @@ public:
     [[nodiscard]] bool contains(double x, double y) const noexcept;
     [[nodiscard]] Vec3 clampXY(Vec3 p) const;
     [[nodiscard]] double spacing() const noexcept { return spacing_; }
+    [[nodiscard]] double ocean() const noexcept { return ocean_; }
     [[nodiscard]] std::size_t cachedTiles() const noexcept { return tiles_.size(); }
     [[nodiscard]] std::size_t loads() const noexcept { return loads_; }
     [[nodiscard]] std::string const& id() const noexcept { return id_; }
@@ -37,7 +38,8 @@ private:
 
     std::string id_;
     std::uint32_t side_, columns_, width_, height_;
-    double x0_, y0_, x1_, y1_, spacing_, scale_;
+    std::uint32_t strip_; // rows read at once
+    double x0_, y0_, x1_, y1_, spacing_, scale_, ocean_;
     std::size_t capacity_;
     mutable std::ifstream file_;
     mutable std::list<Tile> tiles_;

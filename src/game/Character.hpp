@@ -28,6 +28,9 @@ struct Item {
     int definition{}, count{}, durability{}, score{}, flags{};
     std::array<int, 5> perks{};
     std::int64_t x32{};
+    // Session-only display metadata. Never write a projected condition back
+    // to the character database or change the simulation's wear counter.
+    bool unsetCondition{};
     bool operator==(Item const&) const = default;
 };
 
@@ -76,6 +79,12 @@ struct Character {
     std::map<std::uint32_t,std::pair<int,std::int64_t>> craftCooldowns{};
     std::map<std::string,std::map<int,Item>> storage{};
     QuestState quests{};
+    // Runtime only. Checkpoints strip these and clamp HP to the unbuffed cap.
+    std::array<int,5> foodBonus{};
+    double foodManaRate{};
+    // Versioned server documents share the character checkpoint transaction.
+    std::map<std::string,std::string> extensions{};
+    bool persistConsumables{}; // runtime capability, never part of a document
     bool operator==(Character const&) const = default;
 };
 

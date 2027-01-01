@@ -2,6 +2,8 @@
 #include "worldserver/ClientInventory.hpp"
 #include "worldserver/Gateway.hpp"
 #include "game/Trades.hpp"
+#include "game/StorageMessage.hpp"
+#include "game/ShedReplication.hpp"
 
 #ifdef EVERWARD_WINSQLITE
 #include <winsqlite/winsqlite3.h>
@@ -41,11 +43,15 @@ Stacks const& stacks(Character const& c,std::string const& town) {
     auto it=c.storage.find(town);
     return it==c.storage.end() ? empty : it->second;
 }
-void rows(std::ostream& out,Stacks const& items) {
+void rows(std::ostream& out,Stacks const& items,EquipmentRules const& rules,bool remoteView=false) {
     out << R"(,"items":[)";
     char const* sep="";
+    // Remote inventories are read-only. Their displayed rows must be
+    // consecutive even when the saved town still has gaps from a transfer.
+    // Keep authoritative local slots stable for in-flight item requests.
+    int index=0;
     for (auto& [slot,item]:items) {
-        out << sep << ClientInventory::summary(slot,item);
+        out << sep << ClientInventory::summary(remoteView ? index++ : slot,item,rules);
         sep=",";
     }
     out << ']';
@@ -56,7 +62,7 @@ void rows(std::ostream& out,Stacks const& items) {
 struct ShedOrder {
     std::string key,instance,category;
     int slot{-1},count{};
-    bool parse(sqlite3* db,std::string_view payload,bool moving,bool group) {
+    bool parse(sqlite3* db,std::string_view payload,bool moving,bool group,bool legacy) {
         if (!db || payload.empty() || payload.size()>1024) return false;
         sqlite3_stmt* s{};
         int rc=sqlite3_prepare_v2(db,"SELECT key,type,value FROM json_each(?1)",-1,&s,nullptr);
@@ -73,13 +79,17 @@ struct ShedOrder {
             auto field=text(0);
             if (text(1)=="text") {
                 if (field=="settlement") key=text(2);
-                else if (field=="class") category=text(2);
+                else if (field=="class") {
+                    auto name=text(2);
+                    category=legacy ? legacyStorageCategory(name) : std::string_view(name);
+                }
                 else if (field=="instance") instance=text(2);
                 else return false;
             } else if (text(1)=="integer" && sqlite3_column_type(s,2)==SQLITE_INTEGER) {
                 auto v=sqlite3_column_int64(s,2);
                 if (field=="slot" && v>=0 && v<=500) slot=static_cast<int>(v);
                 else if (field=="count" && v>0 && v<=INT_MAX) count=static_cast<int>(v);
+                else if (group && field=="class_id" && v>0) category=storageCategory(static_cast<std::uint64_t>(v));
                 else return false;
             } else return false;
         }
@@ -237,7 +247,26 @@ void ClientWorld::init(Gateway& engine,sqlite3* queue) {
         }
         check(rc==SQLITE_DONE);
     }
-    auto path = engine.trades.directory()/"client-world.sqlite";
+    if (!prepared_) loadCatalog(engine.trades,engine.state,false);
+}
+
+// Before selection advertise only the world's directory capability. The
+// selected character must separately pass summary validation in Gateway.
+StorageReadiness ClientWorld::preflight(Trades const& trades,Checkpoint const& state,Character const* selected,
+                                        ShedTransport::StockRules* loaded, std::size_t* masterCount) {
+    if (masterCount) *masterCount=0;
+    if (trades.storage().destinations().empty()) return {};
+    ClientWorld probe;
+    probe.loadCatalog(trades,state,true);
+    if (masterCount) *masterCount=probe.masterItems();
+    if (probe.stockRules_.empty()) return {true,false};
+    auto ready=!selected || !ShedReplication::summary(trades.storage(),*selected,probe.stockRules_,3).empty();
+    if (loaded) *loaded=std::move(probe.stockRules_);
+    return {true,ready};
+}
+
+void ClientWorld::loadCatalog(Trades const& trades,Checkpoint const& state,bool stockOnly) {
+    auto path = trades.directory()/"client-world.sqlite";
     if (!std::filesystem::exists(path)) return; // Old exports lack names and placement refs.
     auto file = path.u8string();
     sqlite3* raw{};
@@ -260,21 +289,21 @@ void ClientWorld::init(Gateway& engine,sqlite3* queue) {
     int seen=0;
     bool stock=false;
     read("SELECT version,population||':'||gathering FROM catalog", [&](Id v,std::string key) {
-        check((v==1 || v==2) && key==engine.state.battle.population.catalog+":"+engine.trades.gathering().identity());
+        check((v==1 || v==2) && key==state.battle.population.catalog+":"+trades.gathering().identity());
         stock=(v==2);
         ++seen;
     });
     check(seen==1);
-    read("SELECT id,json_object('archetype',archetype,'name',name,'type',kind,'damage',"
+    if (!stockOnly) read("SELECT id,json_object('archetype',archetype,'name',name,'type',kind,'damage',"
          "CASE WHEN kind<>'' THEN damage END) FROM actors", [&](Id id,std::string json) {
         // Discard the outer braces to splice the escaped, static fields.
         actors_.emplace(id,json.substr(1,json.size()-2));
     });
-    read("SELECT id,ref FROM places", [&](Id id,std::string ref) {
+    if (!stockOnly) read("SELECT id,ref FROM places", [&](Id id,std::string ref) {
         check(id>=placed && id<carcass && ref.size()==16 && ref.find_first_not_of("0123456789abcdef")==ref.npos);
         places_.emplace(id,std::move(ref));
     });
-    read("SELECT id,json_quote(name) FROM items", [&](Id id,std::string json) {
+    if (!stockOnly) read("SELECT id,json_quote(name) FROM items", [&](Id id,std::string json) {
         items_.emplace(id,std::move(json));
     });
     if (stock) read("SELECT id,weight||':'||category FROM stock", [&](Id id,std::string spec) {
@@ -284,6 +313,11 @@ void ClientWorld::init(Gateway& engine,sqlite3* queue) {
         check(weight>=0 && weight<=1000000);
         stockRules_.emplace(static_cast<int>(id),std::pair{weight,spec.substr(colon+1)});
     });
+    if (stock) {
+        masterItems_=stockRules_.size();
+        auto dir=std::filesystem::absolute(trades.directory());
+        ShedTransport::appendHousingStock(stockRules_,(dir/"../../../data/nw.sqlite").lexically_normal());
+    }
 }
 
 std::string ClientWorld::itemName(int definition) const {
@@ -293,6 +327,11 @@ std::string ClientWorld::itemName(int definition) const {
 
 std::optional<std::string> ClientWorld::act(Gateway& engine, std::string_view action,
                                              std::string_view type, Id number,sqlite3* db,std::string_view payload) {
+    refusal_={};
+    auto refuse=[this](std::string_view reason)->std::optional<std::string>{
+        refusal_=reason;
+        return {};
+    };
     if (!handles(action) || !engine.apply("view")) return {};
     auto& trades=engine.trades;
     auto& battle=engine.state.battle;
@@ -322,7 +361,8 @@ std::optional<std::string> ClientWorld::act(Gateway& engine, std::string_view ac
         engine.combat.requireAlive(id);
         if (action=="gather") {
             auto const& body=engine.world.body(id);
-            if (body.velocity.x || body.velocity.y || !body.grounded) return {};
+            if (!body.grounded) return refuse("Gathering requires ground contact");
+            if (body.velocity.x || body.velocity.y || (walking && walking())) return refuse("Finish walking first");
             auto node=trades.gathering().get(number);
             auto plan=trades.gather(id,number);
             job_=number;
@@ -355,7 +395,15 @@ std::optional<std::string> ClientWorld::act(Gateway& engine, std::string_view ac
         }
         out << '}';
         return out.str();
-    } catch (std::invalid_argument const&) {
+    } catch (std::invalid_argument const& e) {
+        // Only expose fixed gameplay refusals to the authenticated host.
+        if (action=="gather") {
+            for (std::string_view reason : {"Required gathering tool is not equipped", "Wrong gathering tool",
+                     "Broken gathering tool", "Gathering skill too low", "Resource is depleted",
+                     "Resource already in use", "No active carcass", "Finish or cancel the active job first"})
+                if (reason==e.what()) return refuse(reason);
+            if (std::string_view(e.what())=="Resource out of reach") return refuse("Resource out of range");
+        }
         return {};
     } catch (std::out_of_range const&) {
         return {};
@@ -366,25 +414,24 @@ std::optional<std::string> ClientWorld::shed(Gateway& engine,std::string_view ac
                                               sqlite3* db,std::string_view payload) {
     if (action=="storage-close") {
         if (type!="null") return {};
-        bool closed=!open_.empty();
-        open_.clear();
-        shown_.clear();
+        bool closed=shedTransport_.close(engine.state.profiles.at(engine.id));
         return closed ? R"({"closed":true})" : R"({"closed":false})";
     }
     bool moving=!action.starts_with("storage-"), group=action.ends_with("-class");
     ShedOrder arg;
-    if (type!="object" || !arg.parse(db,payload,moving,group)) return {};
+    if (type!="object" || !arg.parse(db,payload,moving,group,engine.legacyShedClasses)) return {};
     auto id=engine.id;
     auto& t=engine.trades;
-    auto const& c=engine.state.profiles.at(id);
-    auto const& town=moving ? open_ : arg.key;
+    auto& c=engine.state.profiles.at(id);
+    auto const& town=moving ? shedTransport_.shown() : arg.key;
     if (town.empty()) return {};
+    // Validate even reads that do not require an open window.
     (void)t.storage().name(town);
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << R"({"settlement":")" << town << '"';
     if (action=="storage-list") {
-        rows(out,stacks(c,town));
+        rows(out,stacks(c,town),t.storage().equipment());
         return out.str()+"}";
     }
     if (action=="storage-stock") {
@@ -399,14 +446,15 @@ std::optional<std::string> ClientWorld::shed(Gateway& engine,std::string_view ac
         return out.str()+"]}";
     }
     auto point=engine.world.body(id).feet;
-    if (engine.state.battle.players.at(id).health<=0 ||
-        !reachable(t,point,action=="storage-open" ? town : open_)) return {};
+    if (engine.state.battle.players.at(id).health<=0) return {};
+    if (!reachable(t,point,action=="storage-open" ? town : shedTransport_.physical())) {
+        if (action=="storage-open") refusal_="Storage out of reach";
+        return {};
+    }
     if (!moving) {
-        if (action=="storage-open") open_=town;
-        shown_=town;
-        out << R"(,"limit":)" << Storage::limit;
+        if (!shedTransport_.select(out,t.storage(),c,town,action=="storage-open",nativeStorage_,selectorEnabled_)) return {};
     } else {
-        if (shown_!=open_) return {};
+        if (!shedTransport_.canTransfer()) return {};
         bool deposit=action.starts_with("deposit");
         auto const& source=deposit ? c.inventory.bag : stacks(c,town);
         if (group) {
@@ -419,7 +467,7 @@ std::optional<std::string> ClientWorld::shed(Gateway& engine,std::string_view ac
             Id count=0;
             std::size_t moved=0;
             for (auto& [slot,item]:selected) {
-                try { t.transfer(id,deposit,town,slot,item.count,item.instance); }
+                try { t.transfer(id,deposit,town,slot,item.count,item.instance,&shedTransport_); }
                 catch (std::invalid_argument const&) { continue; } // Quest-bound, full or otherwise ineligible.
                 ++moved;
                 count+=item.count;
@@ -430,7 +478,7 @@ std::optional<std::string> ClientWorld::shed(Gateway& engine,std::string_view ac
         } else {
             if (!source.contains(arg.slot)) return {};
             auto def=source.at(arg.slot).definition;
-            t.transfer(id,deposit,town,arg.slot,arg.count,arg.instance);
+            t.transfer(id,deposit,town,arg.slot,arg.count,arg.instance,&shedTransport_);
             out << R"(,"item":)" << def << R"(,"count":)" << arg.count;
         }
     }
@@ -438,40 +486,68 @@ std::optional<std::string> ClientWorld::shed(Gateway& engine,std::string_view ac
     return out.str();
 }
 
-void ClientWorld::storage(std::ostream& out,Vec3 point,Trades const& trades,Checkpoint const& state,Id id) {
+void ClientWorld::saveShedVisits(sqlite3* db,Storage const& storage,Character const& c) const {
+    // Stage only POIs from the validated world catalog. Keep the original
+    // discoveries and their references intact. A visit awards no XP.
+    auto visits=shedTransport_.visitPois(storage);
+    if (visits.empty()) return;
+    std::string ids="[";
+    for (auto poi:visits) {
+        if (ids.size()>1) ids+=',';
+        ids+=std::to_string(poi);
+    }
+    ids+=']';
+    LoreRow write(db,R"sql(
+        INSERT INTO character_state(character_id,system,data,updated_at)
+        SELECT id,'territories',json_object('version',1,'discovered',json_array(),
+                                           'nativeShedVisits',json(?4)),CURRENT_TIMESTAMP
+        FROM characters WHERE id=?1 AND uuid=?2 AND owner=?3 AND deleted_at IS NULL AND source IS NULL
+        ON CONFLICT(character_id,system) DO UPDATE SET
+            data=json_set(character_state.data,'$.nativeShedVisits',json(?4)),updated_at=CURRENT_TIMESTAMP
+        WHERE json_type(character_state.data)='object'
+    )sql");
+    write.bind(1,c.id); write.bind(2,c.uuid); write.bind(3,c.owner); write.bind(4,ids);
+    check(!write.next() && sqlite3_changes(db)==1);
+}
+
+void ClientWorld::saveShrines(sqlite3* db,Character const& c) const {
+    if (shrines_.empty()) return;
+    std::string ids;
+    for (auto id:shrines_) ids+=(ids.empty() ? "[" : ",")+std::to_string(id);
+    ids+=']';
+    LoreRow write(db,R"sql(
+        INSERT INTO character_state(character_id,system,data,updated_at)
+        SELECT id,'territories',json_object('version',1,'discovered',json_array(),
+                                           'nativeShrines',json(?4)),CURRENT_TIMESTAMP
+        FROM characters WHERE id=?1 AND uuid=?2 AND owner=?3 AND deleted_at IS NULL AND source IS NULL
+        ON CONFLICT(character_id,system) DO UPDATE SET
+            data=json_set(character_state.data,'$.nativeShrines',json(?4)),updated_at=CURRENT_TIMESTAMP
+        WHERE json_type(character_state.data)='object'
+    )sql");
+    write.bind(1,c.id); write.bind(2,c.uuid); write.bind(3,c.owner); write.bind(4,ids);
+    check(!write.next() && sqlite3_changes(db)==1);
+}
+
+void ClientWorld::validateShed(World const& world,Trades const& trades,Checkpoint const& state,Id id) {
+    auto const& physical=shedTransport_.physical();
+    if (!physical.empty() && (state.battle.players.at(id).health<=0 ||
+            !reachable(trades,world.body(id).feet,physical))) shedTransport_.reset();
+}
+
+void ClientWorld::storage(std::ostream& out,World const& world,Trades const& trades,Checkpoint const& state,Id id) {
+    validateShed(world,trades,state,id);
     auto const& c=state.profiles.at(id);
-    if (!open_.empty() && (state.battle.players.at(id).health<=0 || !reachable(trades,point,open_))) {
-        open_.clear();
-        shown_.clear();
-    }
-    out << R"(,"storage":{"limit":)" << Storage::limit << R"(,"counts":{)";
-    char const* sep="";
-    for (auto& [town,items]:c.storage) {
-        out << sep << '"' << town << "\":" << items.size();
-        sep=",";
-    }
-    out << R"(},"weights":{)";
-    sep="";
-    for (auto& [town,items]:c.storage) {
-        Id total=0;
-        for (auto& [slot,item]:items) {
-            auto rule=stockRules_.find(item.definition);
-            if (rule!=stockRules_.end()) total+=Id(rule->second.first)*item.count;
-        }
-        out << sep << '"' << town << "\":" << total;
-        sep=",";
-    }
-    out << R"(},"bonus":{)";
-    sep="";
-    for (auto& [town,bonus]:storageBonus_) {
-        out << sep << '"' << town << "\":" << bonus;
-        sep=",";
-    }
-    out << R"(},"open":)";
-    if (open_.empty()) out << "null";
-    else {
-        out << '"' << open_ << R"(","shown":")" << shown_ << '"';
-        rows(out,stacks(c,shown_));
+    auto const& physical=shedTransport_.physical();
+    out << R"(,"storage":{"limit":)" << Storage::limit;
+    ShedTransport::appendSummary(out,trades.storage(),c,stockRules_,storageBonus_,nativeStorage_,selectorEnabled_);
+    out << R"(,"open":)";
+    if (physical.empty()) {
+        out << "null";
+        if (nativeStorage_) out << R"(,"shown":null,"can_transfer":false,"items":[])";
+    } else {
+        out << '"' << physical << R"(","shown":")" << shedTransport_.shown() << '"';
+        shedTransport_.appendSelection(out,trades.storage());
+        rows(out,stacks(c,shedTransport_.shown()),trades.storage().equipment(),!shedTransport_.canTransfer());
     }
     out << '}';
 }
@@ -645,7 +721,7 @@ void ClientWorld::append(std::ostream& out, World const& world, Combat& combat, 
     actors(out,world,combat,state.battle);
     resources(out,point,trades,state.battle.work);
     gathering(out,world,trades,state,id);
-    storage(out,point,trades,state,id);
+    storage(out,world,trades,state,id);
     out << R"(,"drops":[)";
     char const* sep="";
     for (auto& [key,bag] : state.battle.population.bags) {

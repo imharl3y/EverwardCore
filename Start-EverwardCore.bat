@@ -2,6 +2,7 @@
 setlocal
 pushd "%~dp0" || exit /b 1
 set "exe=bin\worldserver.exe"
+if not exist "%exe%" set "exe=release\worldserver.exe"
 if not exist "%exe%" set "exe=build-win\Release\worldserver.exe"
 if not exist "%exe%" (
     echo Build the Release target first. See README.md.

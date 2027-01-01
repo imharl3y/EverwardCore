@@ -31,6 +31,15 @@ struct GatherResult {
     std::map<int,int> items;
 };
 
+// The durable source of truth is WorkState. Restore its physical view
+// before placing bodies, including when opening an offline checkpoint.
+struct HarvestCollision {
+    static void restore(PhysicalMap const*, WorkState const&);
+    static void checkDepletion(World const&, CombatId node);
+    static void deplete(World const&, WorkState&, CombatId node, CombatId ready);
+    static void regrow(World const&, WorkState&);
+};
+
 // The world thread owns reservations and depletion. Completion rechecks
 // physical eligibility and stages tool wear and drops in a single inventory.
 class Gathering {

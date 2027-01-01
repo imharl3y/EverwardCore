@@ -295,6 +295,8 @@ std::array<int, 5> Levels::effective(Character const& c) const {
         for (std::size_t i = 0; i < result.size(); ++i)
             result[i] = std::min(cap, result[i] + points[i]);
     }
+    for (std::size_t i=0;i<result.size();++i)
+        result[i]=std::min(cap,result[i]+c.foodBonus[i]);
     return result;
 }
 

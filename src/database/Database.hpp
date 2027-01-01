@@ -33,9 +33,12 @@ public:
     Database(Database const&) = delete;
     Database& operator=(Database const&) = delete;
 
-    std::size_t migrate(bool allowUpgrade = true);
+    std::size_t migrate(bool allowUpgrade = true, bool enableExtensions = false);
+    [[nodiscard]] bool hasExtensions() const;
     // A terrain world binds its asset UUIDs atomically on its first save.
     [[nodiscard]] Checkpoint load(std::string const& mapId = {});
+    [[nodiscard]] std::int64_t revision() const;
+    [[nodiscard]] std::uint64_t tick() const;
     void save(Checkpoint const& snapshot);
 
 private:

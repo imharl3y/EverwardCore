@@ -84,6 +84,12 @@ void writeProfiles(Driver& driver, Profiles const& previous, Profiles const& cur
     auto store = driver.prepare("INSERT INTO everward_items (entity_id, location_kind, slot_id, instance_uuid, "
         "definition_id, quantity, durability, gear_score, item_flags, perk0, perk1, perk2, perk3, perk4, appearance) "
         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    // A UUID can move to a lower-numbered owner. Clear all changed owners
+    // before any inserts, under the same world revision lock.
+    for (auto const& [id, c] : current) {
+        auto old=previous.find(id);
+        if (old!=previous.end() && c.inventory!=old->second.inventory) clear->execute({id});
+    }
     for (auto const& [id, c] : current) {
         auto old = previous.find(id);
         if (old != previous.end() && c == old->second) continue;
@@ -97,7 +103,6 @@ void writeProfiles(Driver& driver, Profiles const& previous, Profiles const& cur
             data.emplace_back(id);
             change->execute(data);
             if (c.inventory == old->second.inventory) continue;
-            clear->execute({id});
         }
         for (std::size_t kind = 0; kind < containers.size(); ++kind) {
             for (auto const& [slot, item] : c.inventory.*containers[kind]) {

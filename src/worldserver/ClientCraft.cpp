@@ -54,47 +54,57 @@ std::optional<std::string> ClientCraft::order(sqlite3* db, Gateway& engine, Pres
             return active ? R"({"cancelled":true})" : R"({"cancelled":false})";
         }
         require(action=="craft" && type=="object" && !busy());
-        auto id=engine.id;
-        engine.combat.encounters().requireParticipant(id);
-        engine.combat.requireAlive(id);
-        engine.trades.requireIdle(id);
-        ClientCraft job;
+        CraftOrder parsed;
         sqlite3_stmt* raw{};
         int rc=sqlite3_prepare_v2(db,request,-1,&raw,nullptr);
         std::unique_ptr<sqlite3_stmt,decltype(&sqlite3_finalize)> stmt(raw,sqlite3_finalize);
         require(rc==SQLITE_OK && sqlite3_bind_text(raw,1,value.data(),static_cast<int>(value.size()),SQLITE_TRANSIENT)==SQLITE_OK);
         require(sqlite3_step(raw)==SQLITE_ROW);
-        job.recipe_=static_cast<std::uint32_t>(sqlite3_column_int64(raw,0));
-        job.quantity_=sqlite3_column_int(raw,1);
+        parsed.recipe=static_cast<std::uint32_t>(sqlite3_column_int64(raw,0));
+        parsed.quantity=sqlite3_column_int(raw,1);
         auto station=reinterpret_cast<char const*>(sqlite3_column_text(raw,2));
         require(station!=nullptr);
-        job.station_.assign(station,static_cast<std::size_t>(sqlite3_column_bytes(raw,2)));
+        std::string location(station,static_cast<std::size_t>(sqlite3_column_bytes(raw,2)));
         do {
             if (sqlite3_column_type(raw,3)==SQLITE_NULL) break; // empty array
             std::string_view kind(reinterpret_cast<char const*>(sqlite3_column_text(raw,3)));
             auto pick=sqlite3_column_int64(raw,4);
             require(kind=="null" || (kind=="integer" && 1<=pick && pick<(1<<20)));
-            job.choices_.push_back(static_cast<int>(pick));
+            parsed.choices.push_back(static_cast<int>(pick));
         } while ((rc=sqlite3_step(raw))==SQLITE_ROW);
-        require(rc==SQLITE_DONE || job.choices_.empty());
-        auto& book=engine.trades.crafting();
-        auto& recipe=book.recipe(job.recipe_);
-        require(job.choices_.size()==recipe.ingredients.size());
-        job.name_=recipe.name;
-        using namespace std::chrono;
-        auto epoch=duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
-        book.preflight(engine.state.profiles.at(id),position(engine),job.station_,job.recipe_,
-                       job.quantity_,job.choices_,epoch);
-        job.start_=engine.world.tick();
-        require(job.start_<=std::numeric_limits<std::uint64_t>::max()-craftTicks);
-        job.id_=std::max(id_+1,job.start_);
-        job.end_=job.start_+craftTicks;
-        job.state_=State::crafting;
-        display.live.stop();
-        *this=std::move(job);
+        require(rc==SQLITE_DONE || parsed.choices.empty());
+        begin(engine,display,std::move(location),std::move(parsed));
         return status();
     } catch (std::invalid_argument const&) { return {}; }
       catch (std::out_of_range const&) { return {}; }
+}
+
+void ClientCraft::begin(Gateway& engine,Presentation& display,std::string station,CraftOrder intent) {
+    require(!busy());
+    auto id=engine.id;
+    engine.combat.encounters().requireParticipant(id);
+    engine.combat.requireAlive(id);
+    engine.trades.requireIdle(id);
+    ClientCraft job;
+    job.recipe_=intent.recipe;
+    job.quantity_=intent.quantity;
+    job.station_=std::move(station);
+    job.choices_=std::move(intent.choices);
+    auto& book=engine.trades.crafting();
+    auto& recipe=book.recipe(job.recipe_);
+    require(job.choices_.size()==recipe.ingredients.size());
+    job.name_=recipe.name;
+    using namespace std::chrono;
+    auto epoch=duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
+    book.preflight(engine.state.profiles.at(id),position(engine),job.station_,job.recipe_,
+                   job.quantity_,job.choices_,epoch);
+    job.start_=engine.world.tick();
+    require(job.start_<=std::numeric_limits<std::uint64_t>::max()-craftTicks);
+    job.id_=std::max(id_+1,job.start_);
+    job.end_=job.start_+craftTicks;
+    job.state_=State::crafting;
+    display.live.stop();
+    *this=std::move(job);
 }
 
 void ClientCraft::refresh(Gateway& engine) {

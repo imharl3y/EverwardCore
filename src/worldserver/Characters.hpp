@@ -3,6 +3,7 @@
 #include "common/Accounts.hpp"
 #include "common/Config.hpp"
 #include "database/Database.hpp"
+#include "game/NativeProfile.hpp"
 #include "worldserver/Snapshot.hpp"
 
 #include <optional>
@@ -22,7 +23,15 @@ public:
     void validate() const;
     void authorize(std::int64_t id);
     void requirePlayer(std::int64_t id);
-    void requireAdmin() { login(true); }
+    void requireAdmin() { authenticate(true); }
+    void login(std::string token);
+    [[nodiscard]] std::string acquireLease();
+    void heartbeat(std::string_view lease, bool playing);
+    void releaseLease(std::string_view lease);
+    [[nodiscard]] std::vector<NativeCharacter> nativeRoster(World const& world,
+                                                           std::filesystem::path const& profile);
+    [[nodiscard]] std::int64_t selectNative(World const& world, std::filesystem::path const& profile,
+                                            std::string_view uuid);
     void recheck() const;
     [[nodiscard]] bool leased(std::string_view lease, int minimumRank=0) const {
         return accounts_ && !owner_.empty() && accounts_->leased(token_,lease,minimumRank);
@@ -33,7 +42,7 @@ public:
     bool execute(World& world, std::string_view action, std::span<char* const> args);
 
 private:
-    void login(bool admin = false);
+    void authenticate(bool admin = false);
     [[nodiscard]] bool owns(Character const& c) const;
     Config const& config_;
     Profiles& profiles_;

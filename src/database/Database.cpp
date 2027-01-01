@@ -81,6 +81,37 @@ bool checkMap(Driver& db, std::string const& map) {
     return true;
 }
 
+// Both inputs are ordered by id. The world revision lock protects the diff,
+// and a prepared statement costs a server round trip on MySQL, so prepare
+// only the operations this checkpoint actually needs.
+void writeEntities(Driver& db, std::vector<Entity> const& previous, std::vector<Entity> const& next) {
+    if (next.empty()) {
+        if (!previous.empty()) db.exec("DELETE FROM everward_entities");
+        return;
+    }
+    std::unique_ptr<Statement> insert, change, remove;
+    auto old = previous.begin();
+    auto current = next.begin();
+    while (old != previous.end() || current != next.end()) {
+        if (current == next.end() || (old != previous.end() && old->id < current->id)) {
+            if (!remove) remove = db.prepare("DELETE FROM everward_entities WHERE id=?");
+            remove->execute({old->id});
+            ++old;
+        } else if (old == previous.end() || current->id < old->id) {
+            if (!insert) insert = db.prepare("INSERT INTO everward_entities (id, name, x, y, z) VALUES (?, ?, ?, ?, ?)");
+            insert->execute({current->id, current->name, current->x, current->y, current->z});
+            ++current;
+        } else {
+            if (*old != *current) {
+                if (!change) change = db.prepare("UPDATE everward_entities SET name=?, x=?, y=?, z=? WHERE id=?");
+                change->execute({current->name, current->x, current->y, current->z, current->id});
+            }
+            ++old;
+            ++current;
+        }
+    }
+}
+
 } // namespace
 
 void db::checkTables(Rows const& tables) {
@@ -93,6 +124,7 @@ void db::checkTables(Rows const& tables) {
         names.erase("everward_map");
         names.erase("everward_characters");
         names.erase("everward_items");
+        names.erase("everward_extensions");
         for (auto table : {"everward_mastery","everward_vitals","everward_enemies","everward_cooldowns","everward_impacts",
                            "everward_population","everward_participants","everward_actors","everward_dormant","everward_loot",
                            "everward_trade_world","everward_trades","everward_recipes","everward_storage",
@@ -108,11 +140,13 @@ struct Database::Impl {
     std::unique_ptr<Driver> connection;
     std::filesystem::path root;
     Integer revision = 0;
+    std::uint64_t tick{};
     bool ready = false;
     std::string mapId{};
+    std::vector<Entity> entities{};
     Profiles saved{};
     Battle battle{};
-    bool loaded{};
+    bool loaded{}, extensions{};
 
     Driver& checked() const {
         if (!ready) throw std::logic_error("Call migrate before loading or saving");
@@ -128,7 +162,9 @@ Database::Database(MySqlOptions opts, std::filesystem::path root)
 
 Database::~Database() = default;
 
-std::size_t Database::migrate(bool allowUpgrade) {
+bool Database::hasExtensions() const { return impl_->ready && impl_->extensions; }
+
+std::size_t Database::migrate(bool allowUpgrade, bool enableExtensions) {
     impl_->ready = false;
     impl_->loaded = false;
     auto& driver = *impl_->connection;
@@ -165,13 +201,30 @@ std::size_t Database::migrate(bool allowUpgrade) {
     db::verifyBattleSchema(driver);
     db::verifyTradeSchema(driver);
     db::verifyQuestSchema(driver);
+    // Existing installations only opt in via an explicit migration. A status
+    // query, preview or save against a legacy world never upgrades it here.
+    if (allowUpgrade && (installed.empty() || enableExtensions)) {
+        driver.exec(std::string("CREATE TABLE IF NOT EXISTS everward_extensions ("
+            "entity_id BIGINT NOT NULL, kind VARCHAR(32) NOT NULL, "
+            "payload MEDIUMTEXT NOT NULL, PRIMARY KEY(entity_id,kind))")+
+            (driver.mysql() ? " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4" : ""));
+    }
+    impl_->extensions=driver.hasExtensions();
+    if (impl_->extensions) driver.query("SELECT entity_id,kind,payload FROM everward_extensions WHERE 1=0");
     if (sqliteUpgrade) sqliteUpgrade->commit();
     impl_->ready = true;
     return files.size() - installed.size();
 }
 
+static void validateDocument(std::string const& kind,std::string const& data) {
+    if (kind.empty() || kind.size()>32 || kind.find_first_not_of("abcdefghijklmnopqrstuvwxyz_")!=kind.npos ||
+        data.size()>262144 || data.find('\0')!=data.npos)
+        throw std::invalid_argument("Invalid character document");
+}
+
 Checkpoint Database::load(std::string const& mapId) {
     auto& driver = impl_->checked();
+    impl_->loaded = false;
     Transaction reader(driver, false);
     auto [tick, revision] = state(driver);
     checkMap(driver, mapId);
@@ -183,6 +236,15 @@ Checkpoint Database::load(std::string const& mapId) {
         World::validate(entity);
     }
     snapshot.profiles = db::readProfiles(driver);
+    if (impl_->extensions) {
+        for (auto const& row:driver.query("SELECT entity_id,kind,payload FROM everward_extensions")) {
+            auto& docs=snapshot.profiles.at(std::get<Integer>(row[0])).extensions;
+            auto const& key=std::get<std::string>(row[1]);
+            auto const& data=std::get<std::string>(row[2]);
+            validateDocument(key,data);
+            if (!docs.emplace(key,data).second) throw std::runtime_error("Duplicate character document");
+        }
+    }
     db::readBattle(driver, snapshot);
     db::readTrades(driver, snapshot);
     db::readQuests(driver, snapshot);
@@ -191,12 +253,23 @@ Checkpoint Database::load(std::string const& mapId) {
     db::checkBattle(snapshot, {});
     db::checkProfiles(snapshot, {});
     reader.commit();
+    impl_->entities = snapshot.entities;
     impl_->saved = snapshot.profiles;
     impl_->battle = snapshot.battle;
     impl_->mapId = mapId;
     impl_->revision = revision;
+    impl_->tick=snapshot.tick;
     impl_->loaded = true;
     return snapshot;
+}
+
+std::int64_t Database::revision() const {
+    if (!impl_->loaded) throw std::logic_error("No checkpoint loaded");
+    return impl_->revision;
+}
+std::uint64_t Database::tick() const {
+    if (!impl_->loaded) throw std::logic_error("No checkpoint loaded");
+    return impl_->tick;
 }
 
 void Database::save(Checkpoint const& snapshot) {
@@ -209,7 +282,19 @@ void Database::save(Checkpoint const& snapshot) {
     auto nextBattle = snapshot.battle;
     auto next = snapshot.profiles;
     if (snapshot.tick > World::maxTick) throw std::invalid_argument("Tick out of range");
-    for (auto const& entity : snapshot.entities) World::validate(entity);
+    bool entitiesChanged = snapshot.entities != impl_->entities;
+    std::vector<Entity> entities;
+    if (entitiesChanged) {
+        entities = snapshot.entities;
+        if (!std::ranges::is_sorted(entities, {}, &Entity::id))
+            std::ranges::sort(entities, {}, &Entity::id);
+        Integer last = 0;
+        for (auto const& entity : entities) {
+            World::validate(entity);
+            if (entity.id == last) throw std::invalid_argument("Duplicate entity id");
+            last = entity.id;
+        }
+    }
     Transaction writer(driver);
     auto [tick, revision] = state(driver, true);
     if (revision != impl_->revision) throw std::runtime_error("Stale checkpoint. Reload before saving.");
@@ -217,10 +302,30 @@ void Database::save(Checkpoint const& snapshot) {
     if (snapshot.tick < static_cast<std::uint64_t>(tick)) throw std::invalid_argument("World tick cannot decrease");
     if (!checkMap(driver, impl_->mapId) && !impl_->mapId.empty())
         driver.prepare("INSERT INTO everward_map (singleton, asset_ids) VALUES (1, ?)")->execute({impl_->mapId});
-    driver.exec("DELETE FROM everward_entities");
-    auto insert = driver.prepare("INSERT INTO everward_entities (id, name, x, y, z) VALUES (?, ?, ?, ?, ?)");
-    for (auto const& e : snapshot.entities) insert->execute({e.id, e.name, e.x, e.y, e.z});
+    if (entitiesChanged) writeEntities(driver, impl_->entities, entities);
     db::writeProfiles(driver, impl_->saved, next);
+    for (auto const& [id,c]:next) {
+        auto old=impl_->saved.find(id);
+        if (old==impl_->saved.end() ? c.extensions.empty() : c.extensions==old->second.extensions) continue;
+        if (!impl_->extensions) throw std::runtime_error("Run --migrate before saving character documents");
+        // A timer update must not rewrite unrelated escrow or social state.
+        if (old!=impl_->saved.end()) for (auto const& [key,data]:old->second.extensions) {
+            if (!c.extensions.contains(key))
+                driver.prepare("DELETE FROM everward_extensions WHERE entity_id=? AND kind=?")->execute({id,key});
+        }
+        for (auto const& [key,data]:c.extensions) {
+            if (old!=impl_->saved.end() && old->second.extensions.contains(key)) {
+                if (old->second.extensions.at(key)==data) continue;
+                validateDocument(key,data);
+                driver.prepare("UPDATE everward_extensions SET payload=? WHERE entity_id=? AND kind=?")
+                    ->execute({data,id,key});
+                continue;
+            }
+            validateDocument(key,data);
+            driver.prepare("INSERT INTO everward_extensions (entity_id,kind,payload) VALUES (?,?,?)")
+                ->execute({id,key,data});
+        }
+    }
     db::writeBattle(driver, impl_->saved, impl_->battle, snapshot);
     db::writeTrades(driver,impl_->saved,impl_->battle.work,snapshot);
     db::writeQuests(driver,impl_->saved,impl_->battle.questCatalog,snapshot);
@@ -228,9 +333,11 @@ void Database::save(Checkpoint const& snapshot) {
         ->execute({static_cast<Integer>(snapshot.tick), revision + 1});
     driver.checkpoint(static_cast<Integer>(snapshot.tick),revision+1,static_cast<Integer>(snapshot.entities.size()));
     writer.commit();
+    if (entitiesChanged) impl_->entities.swap(entities);
     impl_->saved.swap(next);
     impl_->battle = std::move(nextBattle);
     ++impl_->revision;
+    impl_->tick=snapshot.tick;
 }
 
 } // namespace everward

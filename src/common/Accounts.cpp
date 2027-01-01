@@ -1,4 +1,5 @@
 #include "common/Accounts.hpp"
+#include "common/AccountWriter.hpp"
 
 #ifdef EVERWARD_WINSQLITE
 #include <winsqlite/winsqlite3.h>
@@ -11,9 +12,11 @@
 #include <bcrypt.h>
 #else
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #endif
 
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <memory>
 #include <stdexcept>
@@ -37,9 +40,7 @@ bool identifier(std::string_view value, std::size_t limit) {
     return !value.empty() && value.size() <= limit && value.find_first_not_of(allowed) == value.npos;
 }
 
-Digest digest(std::string_view token) {
-    // The service issues URL-safe tokens and stores SHA-256 of their UTF-8 bytes.
-    require(identifier(token, 256));
+Digest hashBytes(std::string_view token) {
     Digest result{};
 #ifdef _WIN32
     BCRYPT_ALG_HANDLE provider{};
@@ -55,6 +56,12 @@ Digest digest(std::string_view token) {
             length == result.size());
 #endif
     return result;
+}
+
+Digest digest(std::string_view token) {
+    // The service issues URL-safe tokens and stores SHA-256 of their UTF-8 bytes.
+    require(identifier(token, 256));
+    return hashBytes(token);
 }
 
 Connection readOnly(std::filesystem::path const& path) {
@@ -82,10 +89,7 @@ Query prepare(Connection const& db, char const* sql) {
 // change is visible on the next check. The world role cannot read salts
 // or password hashes. All token material stays in digest form in SQL.
 std::string hex(Digest const& bytes) {
-    static constexpr char digits[]="0123456789abcdef";
-    std::string result;
-    for (auto b:bytes) { result+=digits[b>>4]; result+=digits[b&15]; }
-    return result;
+    return auth::hex({reinterpret_cast<char const*>(bytes.data()), bytes.size()});
 }
 
 std::string lookup(std::string const& sql) {
@@ -115,7 +119,84 @@ std::string lookup(std::string const& sql) {
 constexpr auto active=" AND p.banned=0 AND (p.suspended_until IS NULL OR p.suspended_until<=UNIX_TIMESTAMP()) "
                       "AND t.expires_at>UNIX_TIMESTAMP() AND p.rank BETWEEN 0 AND 3";
 #endif
+
+// All token values in SQL are fixed-size hex digests. The login writer
+// serializes with the launcher and policy editor across processes.
+std::string leaseKey(std::string_view token, std::string_view lease) {
+    return "token=X'" + auth::digestHex(token) + "' AND lease=X'" + auth::digestHex(lease) + "'";
+}
+
+std::string activeAccount(auth::Writer const& db, std::string_view token) {
+    auto hash = "X'" + auth::digestHex(token) + "'";
+    auto now = std::to_string(db.now());
+    auto sql = "SELECT a.id,a.owner FROM accounts a JOIN tokens t ON t.account=a.id "
+               "JOIN account_policy p ON p.account=a.id WHERE t.hash=" + hash +
+               " AND a.id>0 AND t.expires_at>" + now + " AND p.banned=0 AND p.rank BETWEEN 0 AND 3 "
+               "AND (p.suspended_until IS NULL OR p.suspended_until<=" + now + ")";
+    if (!db.mysql()) {
+        sql += " AND typeof(a.id)='integer' AND typeof(a.owner)='text' AND typeof(t.account)='integer'"
+               " AND typeof(t.expires_at)='integer' AND typeof(p.account)='integer'"
+               " AND typeof(p.banned)='integer' AND typeof(p.rank)='integer'"
+               " AND typeof(p.suspended_until) IN ('null','integer')"
+               " AND (SELECT count(*) FROM tokens WHERE hash=" + hash + ")=1"
+               " AND (SELECT count(*) FROM accounts WHERE id=a.id)=1"
+               " AND (SELECT count(*) FROM accounts WHERE owner COLLATE BINARY=a.owner)=1"
+               " AND (SELECT count(*) FROM account_policy WHERE account=a.id)=1";
+    }
+    auto rows = db.query(sql + " LIMIT 2");
+    require(rows.size() == 1 && rows[0].size() == 2 && identifier(rows[0][1], 32));
+    auto const& number = rows[0][0];
+    std::int64_t id{};
+    auto end = number.data() + number.size();
+    auto result = std::from_chars(number.data(), end, id);
+    require(result.ec == std::errc{} && result.ptr == end && id > 0);
+    return std::to_string(id);
+}
+
+// Only account for time after a playing signal, bounded to two missed
+// five-second reports. Expired leases never contribute additional time.
+void creditPlaytime(auth::Writer const& db, std::string const& key) {
+    auto now = std::to_string(db.now());
+    auto condition = " FROM game_leases WHERE " + key + " AND expires_at>" + now +
+                     " AND playing_since IS NOT NULL AND playing_since<" + now;
+    if (!db.mysql())
+        condition += " AND typeof(expires_at) IN ('real','integer') AND typeof(playing_since) IN ('real','integer')";
+    db.exec("UPDATE account_policy SET playtime=playtime+(SELECT CASE WHEN " + now +
+            "-playing_since>10 THEN 10 ELSE " + now + "-playing_since END" + condition +
+            ") WHERE account=(SELECT account" + condition + ")");
+}
 } // namespace
+
+std::string auth::hex(std::string_view bytes) {
+    static constexpr char digits[]="0123456789abcdef";
+    std::string result;
+    result.reserve(bytes.size() * 2);
+    for (unsigned char b : bytes) { result += digits[b >> 4]; result += digits[b & 15]; }
+    return result;
+}
+
+std::string auth::digestHex(std::string_view token) {
+    auto hash = digest(token);
+    return auth::hex({reinterpret_cast<char const*>(hash.data()), hash.size()});
+}
+
+std::string auth::nameDigestHex(std::string_view key) {
+    // Malformed names share the launcher's empty-key throttle bucket.
+    require(key.empty() || identifier(key, 20));
+    auto hash = hashBytes(key.empty() ? std::string_view("") : key);
+    return auth::hex({reinterpret_cast<char const*>(hash.data()), hash.size()});
+}
+
+std::string auth::newToken() {
+    Digest bytes{};
+#ifdef _WIN32
+    require(BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()),
+                            BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+#else
+    require(RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) == 1);
+#endif
+    return auth::hex({reinterpret_cast<char const*>(bytes.data()), bytes.size()});
+}
 
 Accounts::Accounts(std::filesystem::path const& path) {
     require(!path.empty() && path.native().find(std::filesystem::path::value_type{}) == path.native().npos);
@@ -133,12 +214,53 @@ void Accounts::requireOwner(std::string const& owner) const {
     (void)binding(owner);
 }
 
+std::string Accounts::acquireLease(std::string_view sessionToken) const {
+    auth::Writer db(path_);
+    require(db.mysql() == split_);
+    auto id = activeAccount(db, sessionToken);
+    auto now = std::to_string(db.now());
+    db.exec("DELETE FROM tokens WHERE expires_at<=" + now);
+    db.exec("DELETE FROM game_leases WHERE expires_at<=" + now);
+    require(db.query("SELECT 1 FROM game_leases WHERE account=" + id + " LIMIT 1").empty());
+    auto lease = auth::newToken();
+    require(db.exec("INSERT INTO game_leases(account,token,lease,expires_at,playing_since) VALUES(" +
+                    id + ",X'" + auth::digestHex(sessionToken) + "',X'" + auth::digestHex(lease) + "'," +
+                    std::to_string(db.now() + 45) + ",NULL)") == 1);
+    if (db.mysql()) db.exec("INSERT INTO everward_logs.account_events(event) VALUES('lease_acquired')");
+    db.commit();
+    return lease;
+}
+
+void Accounts::heartbeat(std::string_view sessionToken, std::string_view lease, bool playing) const {
+    auto key = leaseKey(sessionToken, lease);
+    auth::Writer db(path_);
+    require(db.mysql() == split_);
+    auto now = std::to_string(db.now());
+    key += " AND account=" + activeAccount(db, sessionToken) + " AND expires_at>" + now;
+    if (!db.mysql()) key += " AND typeof(expires_at) IN ('real','integer')";
+    creditPlaytime(db, key);
+    require(db.exec("UPDATE game_leases SET expires_at=" + std::to_string(db.now() + 45) +
+                    ",playing_since=" + (playing ? now : "NULL") + " WHERE " + key) == 1);
+    db.commit();
+}
+
+void Accounts::releaseLease(std::string_view sessionToken, std::string_view lease) const {
+    auto key = leaseKey(sessionToken, lease);
+    auth::Writer db(path_);
+    require(db.mysql() == split_);
+    creditPlaytime(db, key);
+    auto removed = db.exec("DELETE FROM game_leases WHERE " + key);
+    require(removed <= 1);
+    if (removed && db.mysql()) db.exec("INSERT INTO everward_logs.account_events(event) VALUES('lease_released')");
+    db.commit();
+}
+
 bool Accounts::leased(std::string_view sessionToken, std::string_view lease, int minimumRank) const {
     if (!identifier(lease,256)) return false;
+    require(minimumRank>=0 && minimumRank<=3);
     auto tokenHash = digest(sessionToken), leaseHash = digest(lease);
 #ifdef EVERWARD_MYSQL
     if (split_) {
-        require(minimumRank>=0 && minimumRank<=3);
         return lookup("SELECT 1 FROM game_leases g JOIN tokens t ON g.token=t.hash AND g.account=t.account "
             "JOIN account_policy p ON p.account=g.account WHERE g.token=UNHEX('"+hex(tokenHash)+
             "') AND g.lease=UNHEX('"+hex(leaseHash)+"') AND g.expires_at>UNIX_TIMESTAMP(NOW(6)) "

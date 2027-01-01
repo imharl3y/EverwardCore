@@ -76,7 +76,7 @@ Dialogue::Dialogue(std::filesystem::path const& directory) {
         population_=r.text(1);
         check(validUuid(population_));
     });
-    std::set<std::string> known;
+    auto& known=placed_;
     rows("SELECT spawn,npc,name,x,y,z,territory,reach FROM speakers",[&](Row r) {
         Speaker speaker{lower(r.text(1)),r.text(2),{r.number(3),r.number(4),r.number(5)},r.integer(6,65535),r.number(7)};
         check(speaker.reach>0 && speaker.reach<=12);
@@ -137,6 +137,14 @@ Speaker const& Dialogue::require(Vec3 p, std::string const& npc) const {
     return *best;
 }
 
+bool Dialogue::definesTopic(std::string const& npc,std::uint32_t topic) const {
+    for (auto const& [id,state]:states_)
+        if (state.npc==npc && std::ranges::any_of(state.options,[&](auto const& option){
+            return tradeKey(option.topic.id)==topic;
+        })) return true;
+    return false;
+}
+
 Conversation Dialogue::view(Character const& c, int level, Quests const& quests, Vec3 p, std::string const& npc) const {
     auto& speaker = require(p,npc);
     Conversation result;
@@ -151,7 +159,8 @@ Conversation Dialogue::view(Character const& c, int level, Quests const& quests,
             if (option.level<=level && Quests::meets(c,option.achievement) && topics.insert(option.topic.id).second)
                 result.topics.push_back(option.topic);
         for (auto key : state.offers)
-            if (quests.rules().quests.contains(key) && quests.available(c,key,speaker.npc)) result.offers.insert(key);
+            if (quests.available(c,key,speaker.npc) && placed(quests.rules().quests.at(key).destination))
+                result.offers.insert(key);
     }
     return result;
 }

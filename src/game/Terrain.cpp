@@ -18,6 +18,10 @@ namespace {
 
 constexpr std::size_t headerSize = 4096;
 constexpr std::size_t byteBudget = 256 * 1024 * 1024;
+// A tile of the real map has 2048 rows, 8 MB. Reading all of it took half a
+// step, and with characters at rest in more tiles than fit, every step read
+// them all again.
+constexpr std::uint32_t stripRows = 64;
 constexpr std::uint32_t maxSide = 4096;
 
 std::string uuid(std::string id) {
@@ -39,7 +43,7 @@ std::string uuid(std::string id) {
 struct Header {
     std::string id;
     std::uint32_t side, columns, rows;
-    double spacing, scale, x, y;
+    double spacing, scale, x, y, ocean;
 };
 
 Header readHeader(std::ifstream& file) {
@@ -91,9 +95,8 @@ Header readHeader(std::ifstream& file) {
     auto text = reinterpret_cast<char const*>(sqlite3_column_text(stmt, 0));
     if (!text)
         throw std::runtime_error("Missing terrain UUID");
-    (void)numeric(8); // Ocean is required metadata even when sampling dry ground.
     return {uuid({text, static_cast<std::size_t>(sqlite3_column_bytes(stmt, 0))}),
-            dimension(1), dimension(2), dimension(3), numeric(4), numeric(5), numeric(6), numeric(7)};
+            dimension(1), dimension(2), dimension(3), numeric(4), numeric(5), numeric(6), numeric(7), numeric(8)};
 }
 
 } // namespace
@@ -119,6 +122,7 @@ Terrain::Terrain(std::filesystem::path const& path, std::size_t capacity) {
         throw std::runtime_error("Terrain file length does not match dimensions");
 
     spacing_ = h.spacing;
+    ocean_ = h.ocean;
     scale_ = h.scale;
     x0_ = h.x;
     y0_ = h.y;
@@ -129,7 +133,10 @@ Terrain::Terrain(std::filesystem::path const& path, std::size_t capacity) {
         (width_ > 1 && x1_ <= x0_) || (height_ > 1 && y1_ <= y0_))
         throw std::runtime_error("Invalid terrain scale or bounds");
 
-    capacity_ = std::min({capacity, byteBudget / (2 * side_ * side_), std::size_t{1024}});
+    // `capacity` counts whole tiles. The same memory holds more strips.
+    strip_ = side_ % stripRows == 0 ? stripRows : side_;
+    auto strips = std::size_t{side_ / strip_};
+    capacity_ = std::min({capacity * strips, byteBudget / (2 * side_ * strip_), std::size_t{1024}});
 }
 
 bool Terrain::contains(double x, double y) const noexcept {
@@ -150,7 +157,7 @@ Terrain::Tile const& Terrain::fetch(std::uint64_t index) const {
     }
 
     // Reuse the oldest buffer so even a miss at capacity stays within budget.
-    auto count = 2 * side_ * side_;
+    auto count = 2 * side_ * strip_;
     Tile tile{index, {}};
     if (tiles_.size() == capacity_) {
         tile.bytes = std::move(tiles_.back().bytes);
@@ -166,8 +173,8 @@ Terrain::Tile const& Terrain::fetch(std::uint64_t index) const {
 }
 
 double Terrain::sample(std::uint32_t x, std::uint32_t y) const {
-    auto index = std::uint64_t{y / side_} * columns_ + x / side_;
-    auto offset = 2 * ((y % side_) * side_ + x % side_);
+    auto index = (std::uint64_t{y / side_} * columns_ + x / side_) * (side_ / strip_) + y % side_ / strip_;
+    auto offset = 2 * (y % strip_ * side_ + x % side_);
     auto const& bytes = fetch(index).bytes;
     return (bytes[offset] | (bytes[offset + 1] << 8)) * scale_;
 }
