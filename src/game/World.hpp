@@ -49,12 +49,21 @@ public:
     [[nodiscard]] PhysicalMap const* map() const { return map_.get(); }
     [[nodiscard]] Entity const& entity(std::int64_t id) const { return entities_.at(id); }
     [[nodiscard]] Kinematics const& body(std::int64_t id) const;
+    // Applies only to an authored collision instance. Never restore a solid
+    // through a body already occupying its volume.
+    bool setStructureActive(std::int64_t instance,bool active);
+    // A camp appears around whoever is there: its maker stands where its steps
+    // come up. Lifts them onto it, or moves them beside it.
+    bool setCamp(std::int64_t owner,int tier,Vec3 at,double turn);
+    // Whoever stood on it falls to the ground below.
+    void dropCamp(std::int64_t owner);
     void walk(std::int64_t id, double vx, double vy, bool jump = false);
+    void followHeight(std::int64_t id,double z);
 
     static void validate(Entity const& entity);
     void spawn(Entity entity);
     void despawn(std::int64_t id);
-    void move(std::int64_t id, double x, double y, double z);
+    void move(std::int64_t id, double x, double y, double z, Stature const& stature = {});
     // Metres per second. Gravity and contacts modify velocity on a physical map.
     void setVelocity(std::int64_t id, double vx, double vy, double vz);
     [[nodiscard]] std::vector<Entity> snapshot() const;
@@ -90,6 +99,7 @@ private:
     void simulate(std::uint64_t steps);
 
     std::uint64_t tick_{};
+    std::uint64_t collisionRevision_{}; // support last tested by the world thread
     std::uint64_t phase_{}; // numerator of the fractional tick over 1,000,000,000
     std::map<std::int64_t, Entity> entities_;
     std::map<Region, std::set<std::int64_t>> regions_;

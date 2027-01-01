@@ -2,7 +2,13 @@
 #include "worldserver/Gateway.hpp"
 #include "worldserver/PreviewTravel.hpp"
 #include "game/Navigation.hpp"
+#include "game/NativeStand.hpp"
 #include "game/Trades.hpp"
+#ifdef EVERWARD_NATIVE_TRANSPORT
+#include "game/NativeBonuses.hpp"
+#include "game/NativeEffects.hpp"
+#include "worldserver/NativeSweep.hpp"
+#endif
 
 #ifdef EVERWARD_WINSQLITE
 #include <winsqlite/winsqlite3.h>
@@ -14,7 +20,9 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <numbers>
 #include <set>
@@ -27,6 +35,7 @@ using std::to_string;
 constexpr int maxSwing = 8; // local_combat.MOST
 constexpr Id choiceTicks = 127 * World::ticksPerSecond;
 constexpr std::uint64_t quietTicks = 10 * World::ticksPerSecond;
+constexpr std::string_view finalStand="ability_sword_finalstand";
 
 void require(bool ok) {
     if (!ok) throw std::invalid_argument("Invalid combat request");
@@ -153,23 +162,20 @@ struct Request {
 // local_ranged.along's sight line using the authoritative actor position.
 Id aimedAt(Gateway const& engine, std::array<double,3> const& aim) {
     auto [dx,dy,dz]=aim;
-    double flat=std::hypot(dx,dy);
-    if (flat<1e-6) return 0;
-    double ux=dx/flat, uy=dy/flat;
+    double norm=std::hypot(dx,dy,dz);
+    if (norm<1e-6) return 0;
     auto& origin=engine.world.entity(engine.id);
+    ProjectilePath ray{{origin.x,origin.y,origin.z},{dx/norm,dy/norm,dz/norm}};
     double nearest=std::numeric_limits<double>::infinity();
     Id target{};
     for (auto const& [key,enemy] : engine.state.battle.enemies) {
         if (key<=spawnBase || !enemy.health) continue;
         auto& mob=engine.world.entity(key);
-        double x=mob.x-origin.x, y=mob.y-origin.y;
-        double ahead=x*ux+y*uy;
-        if (ahead<=0 || ahead>nearest || std::abs(x*uy-y*ux)>.9) continue;
-        double height=origin.z+dz*ahead/flat;
-        if (dz!=0 && (height<mob.z-1.5 || height>mob.z+3.5)) continue;
-        if (ahead<nearest || key<target) {
+        auto along=ray.contact({mob.x,mob.y,mob.z},nearest);
+        if (!along || !ray.pass(engine.world.map(),*along)) continue;
+        if (*along<nearest || key<target) {
             target=key;
-            nearest=ahead;
+            nearest=*along;
         }
     }
     return target;
@@ -189,7 +195,14 @@ Request parse(sqlite3* db, std::string_view action, Value const& value) {
         if (fields.contains("began")) {
             fields.at("began").integer(0,5*World::ticksPerSecond);
             fields.erase("began");
+        }
+        if (fields.contains("dir") || fields.contains("origin")) {
+            require(fields.contains("dir"));
             for (auto key : {"dir","origin"}) if (fields.contains(key)) {
+                if (std::string_view(key)=="origin" && fields.at(key).type=="null") {
+                    fields.erase(key);
+                    continue;
+                }
                 require(fields.at(key).type=="array");
                 auto xyz=entries(db,fields.at(key).text);
                 require(xyz.size()==3);
@@ -202,7 +215,10 @@ Request parse(sqlite3* db, std::string_view action, Value const& value) {
                     require(error==std::errc{} && end==v.text.data()+v.text.size() && std::abs(n)<1e7);
                     vector[i]=n;
                 }
-                if (std::string_view(key)=="dir") order.aim=vector;
+                if (std::string_view(key)=="dir") {
+                    require(std::hypot(vector[0],vector[1],vector[2])>1e-6);
+                    order.aim=vector;
+                }
                 fields.erase(key);
             }
         }
@@ -232,7 +248,7 @@ Request parse(sqlite3* db, std::string_view action, Value const& value) {
                 order.stagger[order.targets[i]]=static_cast<int>(ticks[i].second.integer(0,5*World::ticksPerSecond));
             fields.erase("stagger");
         }
-        require(fields.empty() && (!order.targets.empty() || order.aim));
+        require(fields.empty() && (!order.targets.empty() || action=="ability"));
     }
     return order;
 }
@@ -252,7 +268,7 @@ void ClientCombat::Effort::reset() {
     hit="null";
 }
 
-void ClientCombat::Effort::load(Character const& c) {
+double ClientCombat::Effort::burden(Character const& c) const {
     double total=0;
     for (int slot : {0,1,2,3,4,27}) {
         auto item=c.inventory.worn.find(slot);
@@ -260,7 +276,11 @@ void ClientCombat::Effort::load(Character const& c) {
         auto row=items.find(item->second.definition);
         if (row!=items.end()) total+=row->second.weight;
     }
-    double ratio=total/capacity*100;
+    return total/capacity*100;
+}
+
+void ClientCombat::Effort::load(Character const& c) {
+    double ratio=burden(c);
     dodgeCost=ratio>=slow ? heavy : ratio>=normal ? medium : light;
 }
 
@@ -278,7 +298,63 @@ void ClientCombat::Effort::advance(std::uint64_t now) {
     tick=now;
 }
 
+#ifdef EVERWARD_NATIVE_TRANSPORT
+ClientCombat::Files::Files(sqlite3* db,std::filesystem::path const& rules) {
+    // Native sessions have no staged client_stamina table. Stock weights
+    // truncate fractions, which can put a load on the wrong side of a
+    // dodge threshold. Use the authored weights as native_stamina does.
+    auto dir=std::filesystem::absolute(rules);
+    auto source=(dir/"../../../data/nw.sqlite").lexically_normal().u8string();
+    std::ifstream file(dir/"gear.json",std::ios::binary|std::ios::ate);
+    auto size=static_cast<std::streamoff>(file.tellg());
+    if (file && size>0 && size<=16*1024*1024) {
+        std::string doc(static_cast<std::size_t>(size),'\0');
+        sqlite3* raw{};
+        auto rc=sqlite3_open_v2(reinterpret_cast<char const*>(source.c_str()),&raw,SQLITE_OPEN_READONLY,nullptr);
+        std::unique_ptr<sqlite3,decltype(&sqlite3_close)> source_db(raw,sqlite3_close);
+        if (rc==SQLITE_OK && file.seekg(0).read(doc.data(),size) &&
+            sqlite3_exec(raw,"PRAGMA trusted_schema=OFF",nullptr,nullptr,nullptr)==SQLITE_OK) {
+            auto rows=prepare(raw,R"sql(
+                WITH weights(name,weight,stability) AS MATERIALIZED (
+                    SELECT lower(WeaponID),WeightOverride,0
+                    FROM "sharedassets/springboardentitites/datatables/javelindata_itemdefinitions_armor"
+                    UNION ALL
+                    SELECT lower(WeaponID),WeightOverride,BlockStability
+                    FROM "sharedassets/springboardentitites/datatables/javelindata_itemdefinitions_weapons"
+                )
+                SELECT CAST(i.key AS INTEGER),w.weight,w.stability
+                FROM json_each(?1,'$.items') i CROSS JOIN weights w ON w.name=lower(json_extract(i.value,'$.row'))
+                WHERE json_extract(?1,'$.format')=1 AND w.weight>=0
+            )sql");
+            require(sqlite3_bind_text(rows.get(),1,doc.data(),static_cast<int>(size),SQLITE_STATIC)==SQLITE_OK);
+            while ((rc=sqlite3_step(rows.get()))==SQLITE_ROW) {
+                int definition=sqlite3_column_int(rows.get(),0);
+                double weight=sqlite3_column_double(rows.get(),1);
+                double stability=std::clamp(sqlite3_column_double(rows.get(),2),0.,100.)/100.;
+                if (definition>0 && std::isfinite(weight)) gear.push_back({definition,weight,stability});
+            }
+            require(rc==SQLITE_DONE);
+        }
+    }
+    auto root=(std::filesystem::absolute(rules)/"../../../data").lexically_normal();
+    scream=nativeScreamRule(root/"nw.sqlite");
+    auto known=prepare(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='client_catalog'");
+    catalog=sqlite3_step(known.get())==SQLITE_ROW;
+    setsLoaded=sets.load(db,root/"nw.sqlite");
+    stand=nativeStandRule(root);
+}
+
+void ClientCombat::bind(sqlite3* db, Gateway& engine, Presentation& display, Files const* ready) {
+    std::optional<Files> own;
+    auto files=[&]()->Files const& {
+        if (!ready) ready=&own.emplace(db,engine.trades.directory());
+        return *ready;
+    };
+#else
 void ClientCombat::bind(sqlite3* db, Gateway& engine, Presentation& display) {
+#endif
+    auto shapes=prepare(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='client_contacts'");
+    if (sqlite3_step(shapes.get())==SQLITE_ROW) engine.combat.bindContacts(db);
     auto& s=effort_;
     auto tables=prepare(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('client_effort','client_stamina','client_guard')");
     require(sqlite3_step(tables.get())==SQLITE_ROW);
@@ -309,18 +385,130 @@ void ClientCombat::bind(sqlite3* db, Gateway& engine, Presentation& display) {
             s.enemies[name]={number(1),number(2)!=0};
         }
         require(rc==SQLITE_DONE);
+#ifdef EVERWARD_NATIVE_TRANSPORT
+    } else if ((engine.disposable || engine.publishProfile) && engine.trades.directory().filename()=="phase9-rules") {
+        for (auto const& gear:files().gear) {
+            Item item{};
+            item.definition=gear.definition;
+            s.items[gear.definition]={gear.weight,gear.stability,engine.combat.damage().supportsShield(item)};
+        }
+        s.load(engine.state.profiles.at(engine.id));
+        std::cerr<<"Native stamina equipment="<<s.items.size()<<" dodge-cost="<<s.dodgeCost<<'\n';
+#endif
+    }
+    auto defense=prepare(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='client_stand'");
+    if (sqlite3_step(defense.get())==SQLITE_ROW) {
+        auto row=prepare(db,"SELECT startup,duration,cooldown,damage,guard FROM client_stand");
+        require(sqlite3_step(row.get())==SQLITE_ROW);
+        stand_.startup=sqlite3_column_int(row.get(),0);
+        stand_.duration=sqlite3_column_int(row.get(),1);
+        stand_.cooldown=sqlite3_column_int(row.get(),2);
+        stand_.damage=sqlite3_column_double(row.get(),3);
+        stand_.guard=sqlite3_column_double(row.get(),4);
+        require(stand_.startup>=0 && stand_.duration>0 && stand_.cooldown>=stand_.duration &&
+                stand_.damage>0 && stand_.damage<1 && stand_.guard>0 && stand_.guard<1 &&
+                sqlite3_step(row.get())==SQLITE_DONE);
+#ifdef EVERWARD_NATIVE_TRANSPORT
+    } else if ((engine.disposable || engine.publishProfile) && engine.trades.directory().filename()=="phase9-rules") {
+        scream_=files().scream;
+        gearEffects_=files().catalog;
+        sets_=files().sets;
+        std::cerr<<"Native gear set definitions="<<sets_.size()<<" loaded="<<files().setsLoaded<<'\n';
+        engine.combat.onCast(engine.id,[this,&engine](Id player,int hand) {
+            if (player!=engine.id || !gearEffects_) return;
+            auto const& c=engine.state.profiles.at(player);
+            auto now=static_cast<Id>(engine.world.tick());
+            sets_.sync(c,effects_,now,effort_.exhausted);
+            sets_.cast(effects_,now,engine.combat.damage().weapon(c.inventory.worn.at(hand)));
+        });
+        engine.combat.modifiers(engine.id,[this,&engine](Id player,int hand,std::string_view kind,
+                std::string_view element,std::string const& base,double range,double own,double target) {
+            if (player!=engine.id || !gearEffects_) return Combat::Bonuses{};
+            auto const& c=engine.state.profiles.at(player);
+            auto now=static_cast<Id>(engine.world.tick());
+            sets_.sync(c,effects_,now,effort_.exhausted);
+            auto bonus=nativeBonuses(engine.combat.damage(),c,sets_,effects_,now,hand,kind,element,range,own,target);
+            if (families_ && !base.empty()) bonus.damage+=NativeConsumables::outgoing(*families_,base,effects_.statuses,now);
+            return bonus;
+        });
+        std::cerr<<"Native Scream Fortify rules "<<(scream_ ? "loaded" : "unavailable")<<'\n';
+        if (auto const& rule=files().stand) {
+            stand_.startup=rule->startup;
+            stand_.duration=rule->duration;
+            stand_.cooldown=rule->cooldown;
+            stand_.damage=rule->damage;
+            stand_.guard=rule->guard;
+            stand_.restoration=rule->restoration;
+        }
+        std::cerr<<"Native Final Stand rules "<<(stand_.duration ? "loaded" : "unavailable")
+                 <<" restoration="<<stand_.restoration<<'\n';
+#endif
     }
     s.tick=engine.world.tick();
     s.reset();
-    engine.combat.defend([this,&engine,&display](Id player,Id source) {
-        return player==engine.id && defend(engine,display,source);
+    engine.combat.defendingHand(engine.id,[&engine,&display](Id player,int previous) {
+        auto current=weapon(display);
+        return player==engine.id && current ? current : previous;
+    });
+#ifdef EVERWARD_NATIVE_TRANSPORT
+    engine.combat.visibleTarget(engine.id,[this,&engine](Id player,Id target) {
+        return player!=engine.id || !replicated || replicated(target);
+    });
+#endif
+    engine.combat.armorBonus(engine.id,[this,&engine,&display](Id player,Id now,[[maybe_unused]] bool magic) {
+        if (player!=engine.id) return 0.;
+        auto armor=effects_.statuses.total(PlayerEffects::armor,now);
+#ifdef EVERWARD_NATIVE_TRANSPORT
+        armor+=effects_.statuses.total(magic ? NativeConsumables::elemental : NativeConsumables::physical,now);
+        if (gearEffects_) {
+            auto const& c=engine.state.profiles.at(player);
+            auto hand=weapon(display);
+            auto own=engine.state.battle.players.at(player).health/engine.combat.maximum(player);
+            armor+=NativePerks::evaluate(c,hand,activeShield(engine.combat.damage(),c,hand),own).armor;
+        }
+#endif
+        return armor;
+    });
+    engine.combat.defend(engine.id,[this,&engine,&display](Id player,Id source,int& damage) {
+#ifdef EVERWARD_NATIVE_TRANSPORT
+        // Never take a hit from a placement the native connection cannot
+        // represent, including the interval before player control is released.
+        if (player==engine.id && replicated && !replicated(source)) return true;
+#endif
+        return player==engine.id && defend(engine,display,source,damage);
     });
 }
 
-bool ClientCombat::defend(Gateway& engine, Presentation const& display, Id source) {
+bool ClientCombat::defend(Gateway& engine, Presentation const& display, Id source,int& damage) {
     auto& s=effort_;
     s.advance(engine.world.tick());
     if (s.dodge) return true;
+    auto tick=static_cast<Id>(s.tick);
+    effects_.checkGear(engine.state.profiles.at(engine.id),weapon(display),tick);
+    damage=effects_.damageTaken(damage,tick);
+#ifdef EVERWARD_NATIVE_TRANSPORT
+    auto const* attack=engine.combat.enemyStrike(source);
+    if (gearEffects_ && damage>0) {
+        auto const& c=engine.state.profiles.at(engine.id);
+        sets_.sync(c,effects_,tick,s.exhausted);
+        auto const& base=engine.state.battle.enemies.at(source).base;
+        auto element=attack ? std::string_view(attack->element) : engine.combat.damage().enemyElement(base,source-spawnBase);
+        auto extra=sets_.taken(effects_,tick,element);
+        // The creature's generic melee contact has no light/heavy tag.
+        // Only apply reductions valid for every attack type here.
+        auto hand=weapon(display);
+        auto own=engine.state.battle.players.at(engine.id).health/engine.combat.maximum(engine.id);
+        auto perks=NativePerks::evaluate(c,hand,activeShield(engine.combat.damage(),c,hand),own);
+        auto absorption=effects_.statuses.total(NativeConsumables::protection(element),tick);
+        extra-=perks.abilityReduction+std::min(.30,perks.typedReduction(element)+absorption);
+        damage=std::max(1,static_cast<int>(std::round(damage*(1.+extra))));
+    }
+    if (families_) {
+        auto it=engine.state.battle.enemies.find(source);
+        if (it!=engine.state.battle.enemies.end())
+            damage=NativeConsumables::absorb(damage,*families_,it->second.base,effects_.statuses,tick);
+    }
+#endif
     if (!s.blocking || source<=spawnBase) return false;
     auto& p=engine.world.entity(engine.id);
     auto& mob=engine.world.entity(source);
@@ -335,22 +523,93 @@ bool ClientCombat::defend(Gateway& engine, Presentation const& display, Id sourc
     };
     if (slot==24 && gear(slot).shield && worn.contains(27)) slot=27;
     auto row=s.enemies.find(mob.name);
-    // stamina_rules' documented fallback is 100 * 0.33 without a table.
-    double cost=(row==s.enemies.end() ? 33. : row->second.cost)*(1-gear(slot).stability);
+    // Keep the existing authored guard cost unless this action has a
+    // specific stamina modifier. The existing NPC weapon basis is 100.
+    double baseCost=row==s.enemies.end() ? 33. : row->second.cost;
+#ifdef EVERWARD_NATIVE_TRANSPORT
+    if (attack && attack->blockStaminaMod) baseCost=100.* *attack->blockStaminaMod;
+#endif
+    double cost=baseCost*(1-gear(slot).stability);
+    cost=effects_.blockCost(cost,tick);
+#ifdef EVERWARD_NATIVE_TRANSPORT
+    if (gearEffects_) {
+        auto const& base=engine.state.battle.enemies.at(source).base;
+        auto type=attack ? std::string_view(attack->element) : engine.combat.damage().enemyElement(base,source-spawnBase);
+        cost*=1.-effects_.statuses.total(NativeConsumables::blocking(type),tick);
+    }
+#endif
     bool broken=s.cur<=cost;
     s.regen=s.delay;
     if (broken) {
         s.cur=0;
         s.blocking=false;
         s.exhausted=true;
+        s.rolled=false;
         s.winded=s.windedDelay;
     } else s.cur-=cost;
     engine.state.battle.players.at(engine.id).healAt=static_cast<Id>(s.tick)+engine.combat.damage().regenDelay();
     engine.trades.cancel(engine.id);
+#ifdef EVERWARD_NATIVE_TRANSPORT
+    // A blocked blow bypasses Combat::retaliate's ordinary damage observer.
+    CombatNotice guard;
+    guard.enemy=source;
+    guard.player=engine.id;
+    guard.incoming=true;
+    auto const& base=engine.state.battle.enemies.at(source).base;
+    guard.impact=guardImpact(attack,engine.combat.damage().enemyImpact(base,source-spawnBase));
+    feedback(engine,std::move(guard),true,s.tick);
+#endif
     s.hit=R"({"tick":)"+to_string(s.tick)+R"(,"id":)"+to_string(source-spawnBase)+R"(,"stamina":)"+
           to_string(cost)+R"(,"broken":)"+(broken?"true":"false")+R"(,"from":)"+vectorJson({mob.x,mob.y,mob.z})+"}";
     return true;
 }
+
+#ifdef EVERWARD_NATIVE_TRANSPORT
+void ClientCombat::steady(StatusEffects::Tick now,bool on) { NativePerks::steady(effects_,now,on); }
+
+void ClientCombat::feedback(Gateway& engine,CombatNotice hit,bool blocked,std::uint64_t tick) {
+    auto sink=nativeNotices_.lock();
+    if (!sink || sink->size()>256 || hit.enemy<=spawnBase ||
+        !engine.state.battle.enemies.contains(hit.enemy)) return;
+    Feedback event;
+    event.tick=tick;
+    event.blocked=blocked;
+    if (hit.incoming) {
+        // Capture both ends at contact. On a multi-step catch-up tick either
+        // body can already be somewhere else when the sender drains this.
+        auto const& from=engine.world.entity(hit.enemy);
+        auto const& to=engine.world.entity(hit.player);
+        event.attacker={from.x,from.y,from.z};
+        event.victim={to.x,to.y,to.z};
+        event.maximum=engine.combat.maximum(hit.player);
+        auto const& enemy=engine.state.battle.enemies.at(hit.enemy);
+        if (enemy.level>0 && enemy.level<=255) event.level=static_cast<std::uint8_t>(enemy.level);
+        event.impact=hit.impact;
+        // Grit suppresses the knockback and breakout stun, not the health
+        // loss, damage row, direction or feedback event.
+        for (auto const& [key,e]:effects_.statuses.active()) {
+            if (e.activeAt(static_cast<Id>(tick)) && e.spec.categories.contains(tradeKey("Grit"))) {
+                event.impact.distance={};
+                event.impact.stun=0;
+                break;
+            }
+        }
+    } else {
+        auto const& from=engine.world.entity(hit.player);
+        event.attacker={from.x,from.y,from.z};
+        // Resolve the flinch direction from the same contact as damage.
+        // The creature can move or turn before its next network update.
+        auto const& active=engine.state.battle.population.active;
+        if (auto it=active.find(hit.enemy);it!=active.end()) {
+            auto const& victim=engine.world.entity(hit.enemy);
+            event.victim={victim.x,victim.y,victim.z};
+            event.victimYaw=it->second.yaw;
+        }
+    }
+    event.hit=std::move(hit);
+    sink->push_back(std::move(event));
+}
+#endif
 
 bool ClientCombat::handles(std::string_view action) {
     return action=="attack" || action=="strike" || action=="swing" || action=="ability" ||
@@ -359,10 +618,72 @@ bool ClientCombat::handles(std::string_view action) {
            action=="engage" || action=="disengage";
 }
 
-void ClientCombat::event(CombatNotice const& notice, std::uint64_t tick, Id player) {
+void ClientCombat::event(CombatNotice const& notice, std::uint64_t tick, Id player, Gateway* engine) {
     if (notice.player!=player) return;
+    (void)engine;
+#ifdef EVERWARD_NATIVE_TRANSPORT
+    if (engine) feedback(*engine,notice,false,tick);
+    if (notice.incoming && notice.dealt>0) {
+        ++damageSerial_;
+        effects_.statuses.damageReceived(static_cast<Id>(tick));
+        if (!notice.periodic && notice.remaining>0 && harms_ && !notice.status.empty()) {
+            auto key=tradeKey(notice.status);
+            auto row=harms_->find(key);
+            if (row!=harms_->end() && row->second.name==notice.status &&
+                NativeEffects::inflict(row->second,effects_,static_cast<Id>(tick),notice.enemy,
+                                       notice.periodicBase,notice.details.factor)) {
+                if (row->second.fx && statusFx_.size()<32) statusFx_.push_back(key);
+                std::cerr<<"Native NPC effect "<<notice.status<<" source="<<notice.enemy
+                         <<" period="<<row->second.period<<" tick="<<tick<<'\n';
+            }
+        }
+    }
+    if (gearEffects_ && engine && notice.dealt>0 && !notice.periodic) {
+        auto& v=engine->state.battle.players.at(player);
+        auto now=static_cast<Id>(tick);
+        auto const& c=engine->state.profiles.at(player);
+        auto const& p=engine->world.entity(player);
+        auto const& q=engine->world.entity(notice.enemy);
+        auto distance=std::hypot(p.x-q.x,p.y-q.y,p.z-q.z);
+        double maximum=engine->combat.maximum(player);
+        auto const& hit=notice.details;
+        sets_.sync(c,effects_,now,effort_.exhausted);
+        if (!notice.incoming) sets_.spendEnrage(effects_,now,hit.kind,slots_,v.cooldowns);
+        auto steal=sets_.hit(effects_,now,notice.incoming,distance,notice.remaining<=0,hit.kind,v.health/maximum,hit.weapon);
+        if (!notice.incoming && v.health>0) {
+            sets_.cooldowns(effects_,now,slots_,v.cooldowns);
+            auto heal=steal*notice.dealt;
+            auto it=c.inventory.worn.find(hit.slot);
+            if (it!=c.inventory.worn.end() && it->second.instance==hit.instance) {
+                auto shield=activeShield(engine->combat.damage(),c,hit.slot);
+                if (hit.critical) NativePerks::onCritical(effects_,c,hit.slot,shield,now);
+                heal+=NativePerks::leech(effects_,c,hit.slot,shield,now,notice.dealt);
+            }
+            if (heal>0) {
+                heal*=1.+effects_.statuses.total(NativeConsumables::lifesteal,now);
+                v.health=std::min(maximum,v.health+heal);
+            }
+        }
+    }
+#endif
     lastBlow_=tick;
+    if (notice.incoming) killer_=notice.enemy;
+    if (notice.incoming && !notice.remaining) {
+        effects_.statuses.removeOnDeath();
+        effects_.endStand();
+#ifdef EVERWARD_NATIVE_TRANSPORT
+        statusFx_.clear();
+#endif
+    }
     if (notice.enemy<=spawnBase) return;
+#ifdef EVERWARD_NATIVE_TRANSPORT
+    if (scream_ && notice.screamFortify && !notice.incoming && notice.dealt>0 &&
+        notice.ability=="ability_voidgauntlet_scream" &&
+        effects_.fortify(static_cast<Id>(tick),scream_->duration,scream_->stacks,scream_->armor)) {
+        if (scream_->fx && statusFx_.size()<32) statusFx_.push_back(PlayerEffects::screamFortify);
+        std::cerr<<"Native Scream Fortify applied tick="<<tick<<'\n';
+    }
+#endif
     auto target=notice.enemy-spawnBase;
     std::ostringstream out;
     out.imbue(std::locale::classic());
@@ -398,6 +719,7 @@ void ClientCombat::refresh(Gateway& engine, Presentation const& display) {
     hasLore_=display.clientWorld.hasLore();
     effort_.advance(engine.world.tick());
     effort_.load(engine.state.profiles.at(id));
+    effects_.checkGear(engine.state.profiles.at(id),weapon(display),static_cast<Id>(engine.world.tick()));
     auto& battle=engine.state.battle;
     auto& v=battle.players.at(id);
     if (v.health>0) waiting_=false;
@@ -407,19 +729,36 @@ void ClientCombat::refresh(Gateway& engine, Presentation const& display) {
             if (!battle.enemies.at(engaged_).health) engaged_=0;
         } catch (std::invalid_argument const&) { engaged_=0; }
     }
+    refreshAbilities(engine,display);
+}
+
+// Native play does not poll the legacy view. Restore the active hand and
+// any outstanding timers on login or weapon change without auto-attacking.
+void ClientCombat::refreshAbilities(Gateway& engine,Presentation const& display) {
+    auto id=engine.id;
+    auto const& v=engine.state.battle.players.at(id);
     slots_={};
+    nativeAim_={};
+    activePool_=0;
     auto const& character=engine.state.profiles.at(id);
     auto const& worn=character.inventory.worn;
     auto hand=weapon(display);
-    if (worn.contains(hand)) {
+    if (hand && worn.contains(hand)) {
         auto& mastery=engine.combat.mastery();
         if (auto pool=mastery.poolFor(worn.at(hand))) {
-            for (int i=0;i<3;++i) slots_[i]=mastery.ability(character,pool,i);
+            activePool_=pool;
+            for (int i=0;i<3;++i) {
+                slots_[i]=mastery.ability(character,pool,i);
+                if (!slots_[i].empty() && slots_[i]!=finalStand)
+                    nativeAim_[i]=engine.combat.nativeAim(id,pool,slots_[i]);
+            }
         }
     }
     std::erase_if(timers_,[&](auto const& timer){ return !v.cooldowns.contains(timer.first); });
-    for (int i=0;i<3;++i) if (!slots_[i].empty() && v.cooldowns.contains(slots_[i]))
-        timers_.try_emplace(slots_[i],static_cast<Id>(engine.world.tick()),i);
+    for (int i=0;i<3;++i) if (!slots_[i].empty() && v.cooldowns.contains(slots_[i])) {
+        auto it=timers_.try_emplace(slots_[i],static_cast<Id>(engine.world.tick()),i).first;
+        it->second.index=i;
+    }
 }
 
 std::string ClientCombat::fields(Battle const& battle, Id id, std::uint64_t tick) const {
@@ -448,7 +787,8 @@ std::string ClientCombat::fields(Battle const& battle, Id id, std::uint64_t tick
     // Request immediately so the transport doesn't apply the delay twice.
     for (int i=0;i<3;++i) {
         if (i) out << ',';
-        out << (slots_[i].empty() ? "null" : R"({"input":"press","asks_at":0,"targets":true})");
+        if (slots_[i].empty()) out << "null";
+        else out << R"({"input":"press","asks_at":0,"targets":)" << (slots_[i]!=finalStand && !nativeAim_[i]) << '}';
     }
     out << R"(],"cooldowns":{)";
     bool first=true;
@@ -468,10 +808,54 @@ std::string ClientCombat::fields(Battle const& battle, Id id, std::uint64_t tick
     return out.str();
 }
 
+// Nothing begun at the old place goes on at the new one.
+void ClientCombat::moved(Gateway& engine,Presentation& display) {
+    engine.combat.cancelContacts(engine.id);
+    engine.apply("stop");
+    engine.trades.cancel(engine.id);
+    display.craft.cancel();
+    display.clientWorld.act(engine,"storage-close","null",0);
+    waiting_=false;
+    engaged_=0;
+    ++display.warps;
+}
+
+bool ClientCombat::calm(Gateway const& engine) const {
+    auto const& battle=engine.state.battle;
+    return battle.players.at(engine.id).health>0 && !engaged_ &&
+           (!lastBlow_ || engine.world.tick()-*lastBlow_>=quietTicks) &&
+           std::ranges::none_of(battle.enemies,[&](auto const& row){ return row.second.target==engine.id; });
+}
+
+bool ClientCombat::canRecall(sqlite3* db,Gateway const& engine) const {
+    if (!calm(engine)) return false;
+    try { (void)supported(engine,destination(db,engine,true,false,0)); }
+    catch (std::invalid_argument const&) { return false; }
+    return true;
+}
+
+void ClientCombat::awaitRespawn(Gateway& engine) {
+    auto& v=engine.state.battle.players.at(engine.id);
+    if (v.health || !v.respawn) return;
+    v.respawn=static_cast<Id>(engine.world.tick())+choiceTicks;
+    waiting_=true;
+}
+
+bool ClientCombat::respawnAt(Gateway& engine,Presentation& display,Vec3 place) {
+    auto const& v=engine.state.battle.players.at(engine.id);
+    if (v.health || !v.respawn) return false;
+    try { place=supported(engine,place); }
+    catch (std::invalid_argument const&) { return false; }
+    engine.combat.respawn(engine.id,place);
+    moved(engine,display);
+    return true;
+}
+
 std::optional<std::string> ClientCombat::order(sqlite3* db, Gateway& engine, Presentation& display,
                                                 std::string_view action, std::string_view type,
                                                 std::string_view text) {
     retry_.clear();
+    refusal_={};
     if (!handles(action)) return {};
     Value value{std::string(type),std::string(text)};
     auto id=engine.id;
@@ -495,8 +879,7 @@ std::optional<std::string> ClientCombat::order(sqlite3* db, Gateway& engine, Pre
             if (camp) require(type=="text" && text=="camp");
             if (travel) {
                 combat.requireAlive(id);
-                require(!engaged_ && (!lastBlow_ || engine.world.tick()-*lastBlow_>=quietTicks));
-                for (auto& [key,enemy] : battle.enemies) require(enemy.target!=id);
+                require(calm(engine));
             } else require(!v.health && v.respawn);
             Id key=(home || inn || camp) ? 0 : value.integer(1,std::numeric_limits<Id>::max());
             auto point=supported(engine,home ? v.home : destination(db,engine,inn,camp,key));
@@ -506,13 +889,7 @@ std::optional<std::string> ClientCombat::order(sqlite3* db, Gateway& engine, Pre
                 if (inn) recalled(db,id,now);
                 combat.encounters().refresh();
             } else combat.respawn(id,point);
-            engine.apply("stop");
-            engine.trades.cancel(id);
-            display.craft.cancel();
-            display.clientWorld.act(engine,"storage-close","null",0);
-            waiting_=false;
-            engaged_=0;
-            ++display.warps;
+            moved(engine,display);
             std::string label=home ? "null" : inn ? R"("inn")" : camp ? R"("camp")" : to_string(key);
             return R"({"point":)"+label+R"(,"position":)"+vectorJson(engine.world.body(id).feet)+
                    (travel ? R"(,"origin":)"+vectorJson(origin) : "")+"}";
@@ -527,14 +904,16 @@ std::optional<std::string> ClientCombat::order(sqlite3* db, Gateway& engine, Pre
         auto& s=effort_;
         s.advance(engine.world.tick());
         if (action=="dodge") {
-            require(type=="null" && !s.spent() && s.dodge<=4);
+            require(type=="null");
+            if (s.spent()) throw std::invalid_argument("Insufficient stamina");
+            if (s.dodge>4) throw std::invalid_argument("Dodge still active");
             s.load(engine.state.profiles.at(id));
             s.regen=s.delay;
             s.dodge=15;
             if (s.cur<s.dodgeCost) {
                 s.cur=0;
                 s.winded=s.windedDelay;
-                s.exhausted=true;
+                s.exhausted=s.rolled=true;
             } else s.cur-=s.dodgeCost;
             return R"({"until":)"+to_string(now+s.dodge)+R"(,"stamina":)"+to_string(s.cur)+
                    R"(,"exhausted":)"+(s.exhausted ? "true" : "false")+"}";
@@ -593,6 +972,8 @@ std::optional<std::string> ClientCombat::order(sqlite3* db, Gateway& engine, Pre
         if (action=="wield") {
             auto slot=static_cast<int>(value.integer(24,25));
             require(engine.state.profiles.at(id).inventory.worn.contains(slot));
+            if (slot!=weapon(display)) combat.cancelContacts(id,true);
+            if (slot!=24) effects_.endStand();
             display.hand=to_string(slot);
             engaged_=0;
             return R"({"slot":)"+display.hand+"}";
@@ -604,24 +985,75 @@ std::optional<std::string> ClientCombat::order(sqlite3* db, Gateway& engine, Pre
         contacts_.clear();
         if (action=="ability") {
             auto& character=engine.state.profiles.at(id);
+#ifdef EVERWARD_NATIVE_TRANSPORT
+            if (gearEffects_ && sets_.silenced(effects_,now)) throw std::invalid_argument("Silenced");
+#endif
             auto name=combat.mastery().ability(character,combat.pool(id,hand),request.slot);
-            if (request.aim && combat.damage().ranged(character.inventory.worn.at(hand)))
+            auto start=now;
+            if (name==finalStand) {
+                auto& worn=character.inventory.worn;
+                if (!stand_.duration) throw std::invalid_argument("Missing stance rules");
+                if (hand!=24 || !worn.contains(27)) throw std::invalid_argument("Shield required");
+                if (v.cooldowns.contains(name) && v.cooldowns.at(name)>now)
+                    throw std::invalid_argument("Ability on cooldown");
+                require(now<=std::numeric_limits<Id>::max()-stand_.startup-stand_.cooldown);
+                start=now+stand_.startup;
+                double restoration{};
+#ifdef EVERWARD_NATIVE_TRANSPORT
+                if (stand_.restoration && std::ranges::any_of(
+                    combat.mastery().upgrades(character,combat.pool(id,hand)),[](auto const& upgrade) {
+                        return tradeKey(upgrade)==tradeKey("Upgrade_Sword_FinalStand_Heal");
+                    })) restoration=stand_.restoration;
+#endif
+                require(effects_.startStand(character,start,stand_.duration,stand_.damage,stand_.guard,restoration));
+#ifdef EVERWARD_NATIVE_TRANSPORT
+                if (gearEffects_) sets_.cast(effects_,now,combat.damage().weapon(worn.at(hand)));
+#endif
+                v.cooldowns[name]=start+combat.abilityCooldown(id,hand,stand_.cooldown);
+            } else if (request.aim && !combat.nativeAim(id,combat.pool(id,hand),name) &&
+                       combat.damage().ranged(character.inventory.worn.at(hand))) {
                 target=aimedAt(engine,*request.aim);
-            require(target!=0);
-            // Native plans are single-target. Preserve the adapter's aim
-            // order and validate range and cover at cast and impact.
-            combat.cast(id,target,hand,request.slot);
-            timers_[name]={now,request.slot};
+                std::vector<Id> aimed;
+                if (target) aimed.push_back(target);
+                auto const& dir=*request.aim;
+                combat.cast(id,aimed,hand,request.slot,Vec3{dir[0],dir[1],dir[2]});
+            } else {
+                std::optional<Vec3> aim;
+                if (request.aim) aim=Vec3{request.aim->at(0),request.aim->at(1),request.aim->at(2)};
+                else require(!combat.nativeAim(id,combat.pool(id,hand),name));
+                Combat::ContactTarget atContact;
+#ifdef EVERWARD_NATIVE_TRANSPORT
+                if (name=="ability_greataxe_executioner" && aim && replicated) {
+                    // The visibility predicate holds a weak connection. Never
+                    // retain the input frame, presentation or an actor pointer.
+                    atContact=[id,target,&combat,&battle,&world=engine.world,shown=replicated](Vec3 dir,double reach) {
+                        auto result=NativeSweep::executioner(battle.enemies,world.body(id).feet,dir,reach,target,
+                            [&](Id other) { auto const& e=world.entity(other); return Vec3{e.x,e.y,e.z}; },
+                            shown,[&](Id other) { return combat.meleeContact(id,other); },
+                            [&](Id other) { return battle.population.active.contains(other) ?
+                                combat.encounters().source(other).radius : 0.; });
+                        std::cerr<<"Native combat executioner contact tick="<<world.tick()
+                                 <<" visible="<<result.visible<<" in-reach="<<result.inReach
+                                 <<" in-arc="<<result.inArc<<" clear="<<result.clear
+                                 <<" selected="<<(result.selected ? result.selected-spawnBase : 0)<<'\n';
+                        return result.selected;
+                    };
+                }
+#endif
+                combat.cast(id,request.targets,hand,request.slot,aim,std::move(atContact));
+            }
+            timers_[name]={start,request.slot};
             engaged_=0;
             engine.trades.cancel(id);
             std::ostringstream out;
             out.imbue(std::locale::classic());
             out << R"({"ability":)" << std::quoted(name) << R"(,"slot":)" << request.slot
-                << R"(,"start":)" << now << R"(,"end":)" << v.cooldowns.at(name)
+                << R"(,"start":)" << start << R"(,"end":)" << v.cooldowns.at(name)
                 << R"(,"mana":)" << v.mana << R"(,"hits":[]})";
             return out.str();
         }
         if (now<v.attackReady) {
+            refusal_="Weapon on cooldown";
             retry_="Attack ready at tick "+to_string(v.attackReady);
             return {};
         }
@@ -648,9 +1080,19 @@ std::optional<std::string> ClientCombat::order(sqlite3* db, Gateway& engine, Pre
         }
         return append(contacts_.at(target),R"(,"cooldown":)"+to_string(v.attackReady)+
                       R"(,"engaged":)"+(engaged_ ? "true" : "false"));
-    } catch (std::invalid_argument const&) {
+    } catch (std::invalid_argument const& error) {
+        // Never forward free-form exception text, payloads or identifiers.
+        refusal_="Invalid combat request";
+        for (std::string_view reason:{"Insufficient stamina","Dodge still active",
+             "Ability on cooldown","Empty ability slot","Shield required","Silenced",
+             "Insufficient mana","No living target in reach","Expected horizontal aim","Expected living character",
+             "Unsupported direct attack","Unsupported attack upgrade","Missing stance rules","Invalid ability rules",
+             "Equip a weapon in slot 24 or 25","Weapon has no mastery rules","Enter the population simulation first",
+             "Target out of reach or obstructed","Expected living enemy","Weapon on cooldown"})
+            if (reason==error.what()) { refusal_=reason; break; }
         return {};
     } catch (std::out_of_range const&) {
+        refusal_="Missing combat data";
         return {};
     }
 }

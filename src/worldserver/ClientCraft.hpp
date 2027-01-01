@@ -18,6 +18,9 @@ public:
     std::optional<std::string> order(sqlite3*, Gateway&, Presentation&, std::string_view action,
                                      std::string_view type, std::string_view value);
     bool busy() const { return state_==State::crafting; }
+    bool completed() const { return state_==State::completed; }
+    CraftResult const& result() const { return result_; }
+    void begin(Gateway&,Presentation&,std::string station,CraftOrder intent);
     void cancel() { if (busy()) state_=State::cancelled; }
     void refresh(Gateway&);
     void append(std::ostream&, Character const&, Crafting const&) const;

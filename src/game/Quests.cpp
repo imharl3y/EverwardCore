@@ -1,4 +1,6 @@
 #include "game/Quests.hpp"
+#include "game/QuestLimits.hpp"
+#include "game/BundledContent.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -47,7 +49,7 @@ struct Requirement {
         if (!n || input.empty()) { valid = false; return false; }
         auto name = input.substr(0,n);
         input.remove_prefix(name.size());
-        return known.contains(lower(name));
+        return BundledContent::unlocked(known,lower(name));
     }
     bool both(int depth) {
         bool result = term(depth);
@@ -71,6 +73,44 @@ bool gatheringTask(Text t) {
 bool handIn(Text t) { return t=="taskhaveandreturnitems" || t=="taskgatherandreturnitems"; }
 bool areaTask(Text t) { return t=="tasktriggerarea" || t=="taskgotopoitag" || t=="taskgotopoitagonterritory"; }
 
+// TaskCraftMultipleRecipes stores a list of eligible recipe IDs in ItemDropVC
+// (e.g. Quest_03194_Task_18). The craft event names a single recipe. Never
+// interpret this list as creature families or count one batch multiple times.
+bool recipeList(Text csv, Text recipe = {}) {
+    bool matched=false;
+    for (;;) {
+        auto separator=csv.find(',');
+        auto token=csv.substr(0,separator);
+        auto start=token.find_first_not_of(" \t");
+        if (start==Text::npos) return false;
+        token=token.substr(start,token.find_last_not_of(" \t")-start+1);
+        matched|=recipe==token;
+        if (separator==Text::npos) return recipe.empty() || matched;
+        csv.remove_prefix(separator+1);
+    }
+}
+
+Key eventTarget(QuestTask const& t, QuestEvent event) {
+    switch (event) {
+    case QuestEvent::ScreenOpened:
+        if (t.type=="taskopenuiscreen") return tradeKey(t.topic);
+        break;
+    case QuestEvent::ItemUsed:
+        if (t.type=="taskuseitems") return static_cast<Key>(t.definition);
+        break;
+    case QuestEvent::Interaction:
+        if (t.type=="taskinteract") return tradeKey(t.tag);
+        break;
+    case QuestEvent::GameEvent:
+        if (t.type=="taskgameevent") return tradeKey(t.target);
+        break;
+    case QuestEvent::ModeEntered:
+        if (t.type=="taskgamemode") return tradeKey(t.target);
+        break;
+    }
+    return 0;
+}
+
 bool supported(QuestTask const& task, EquipmentRules const& equipment) {
     auto& t = task.type;
     if (!task.children.empty())
@@ -80,6 +120,13 @@ bool supported(QuestTask const& task, EquipmentRules const& equipment) {
     if (t=="taskachievement" || t=="taskunlockachievement" || t=="tasklockachievement" ||
         t=="taskconversationstate") return !task.name.empty();
     if (t=="taskconversationtopic") return !task.name.empty() && !task.topic.empty();
+    if (t=="taskopenuiscreen") return !task.topic.empty();
+    if (t=="taskinteract") return !task.tag.empty() && task.tag!="returntogiver";
+    if (t=="taskobjective") return !task.name.empty() && task.quantity==1;
+    if (t=="taskuseitems" || t=="taskequipitem") return task.definition>0 && equipment.stack(task.definition)>0;
+    if (t=="taskgamemode" || t=="taskgameevent") return !task.target.empty();
+    if (t=="taskcraftmultiplerecipes") return recipeList(task.target);
+    if (t=="taskrefinerecipe") return !task.target.empty() && task.target.find(',')==std::string::npos;
     if (t=="taskkillcontribution" || t=="taskcraftrecipe") return !task.target.empty();
     if (areaTask(t)) return task.radius>0;
     return t=="taskhavelevel" || t=="taskdie";
@@ -89,6 +136,23 @@ int inBag(Character const& c, int definition) {
     int total = 0;
     for (auto& [slot,item] : c.inventory.bag) if (item.definition == definition) total += item.count;
     return total;
+}
+
+// A give task or an objective drop can grant equipment before the final
+// hand-in. Use the same catalog initializer on every route. A failed roll
+// must not leave a bare item in a bag that will be retried next tick.
+void grantQuest(EquipmentRules const& rules, Inventory& inventory, int definition, int quantity,
+                std::function<void(Item&)> const& initialize) {
+    if (!initialize || rules.stack(definition)!=1) {
+        rules.grant(inventory,definition,quantity);
+        return;
+    }
+    auto next=inventory;
+    rules.grant(next,definition,quantity);
+    for (auto& [slot,item]:next.bag)
+        if (!inventory.bag.contains(slot)) initialize(item);
+    rules.validate(next);
+    inventory=std::move(next);
 }
 
 void take(Character& c, int definition, int amount, bool strict) {
@@ -137,16 +201,20 @@ struct Tree {
 
 // Snapshot eligible steps before delivering an event. Completing one step
 // cannot consume the same kill, dialogue choice or craft again in its successor.
-void deliver(QuestRules const& rules, Character& c, auto event) {
+bool deliver(QuestRules const& rules, Character& c, auto event) {
+    bool advanced=false;
     for (auto& [id,progress] : c.quests.active) {
         auto& q = rules.quests.at(id);
         Tree tree(q,progress);
         for (auto& [index,count] : progress) {
             if (!tree.open[index]) continue;
             auto& t = q.tasks[index];
-            count += std::min(t.quantity-count,event(t));
+            int delta=std::min(t.quantity-count,event(t));
+            count+=delta;
+            advanced|=delta>0;
         }
     }
+    return advanced;
 }
 
 bool matches(Text csv, std::string const& name, QuestRules const& rules) {
@@ -163,11 +231,7 @@ bool matches(Text csv, std::string const& name, QuestRules const& rules) {
 }
 
 bool room(QuestRules const& rules, Character const& c, std::string const& type) {
-    static std::map<std::string,int> const limits{
-        {"Journey",30},{"Mission",30},{"CommunityGoal",50},{"MainStoryQuest",20},{"Event",20},
-        {"DailyChallenge",3},{"WeeklyChallenge",7},{"SkillProgression",20},{"EpicEquipment",20},
-        {"FactionStory",10},{"SeasonQuest",20},{"SeasonEncounter",20},{"Artifact",10},
-        {"MountRace",1},{"MountUnlock",9},{"Affinity",30}};
+    auto const& limits=questLimits();
     auto group = [](std::string const& name) { return name.starts_with("FactionStory_") ? "FactionStory" : name; };
     auto category = group(type);
     if (!limits.contains(category)) return true;
@@ -184,7 +248,7 @@ void removeQuest(Character& c, Key id) {
 } // namespace
 
 Quests::Quests(std::filesystem::path const& dir)
-    : rules_(dir), equipment_(dir/"equipment.json"), levels_(dir/"levels.json") {
+    : directory_(dir), rules_(dir), equipment_(dir/"equipment.json"), levels_(dir/"levels.json") {
     for (auto& [id,q] : rules_.quests) {
         auto& r = q.reward;
         bool items = true;
@@ -192,10 +256,37 @@ Quests::Quests(std::filesystem::path const& dir)
             rewards_.insert(definition);
             if (!equipment_.stack(definition) || quantity>10000) items = false;
         }
-        if (!items || q.unsupportedReward || r.tokens || r.reputation || (r.azoth && r.azothChance!=100) ||
-            q.tasks.empty() || q.destination.empty()) continue;
-        if (std::ranges::all_of(q.tasks,[&](auto& task){ return supported(task,equipment_); }))
-            supported_.insert(id);
+        if (q.unsupportedReward) blocked_[id]="catalog-blocked";
+        else if (!items) blocked_[id]="invalid-item-reward";
+        else if (r.tokens || r.reputation) blocked_[id]="faction-reward";
+        else if (r.azoth && r.azothChance!=100) blocked_[id]="conditional-azoth";
+        else if (q.tasks.empty() || q.tasks.size()>256) blocked_[id]="journal-size";
+        else if (q.destination.empty()) blocked_[id]="missing-turn-in";
+        else for (auto const& task:q.tasks) {
+            if (!supportsTask(task)) {
+                blocked_[id]="unsupported-"+task.type;
+                break;
+            }
+        }
+        if (!blocked_.contains(id)) supported_.insert(id);
+    }
+    // Resolve child objectives from the leaves up. A cycle, missing target or
+    // blocked child must never strand an accepted parent in the journal.
+    std::set<Key> pending;
+    for (auto id:supported_)
+        if (std::ranges::any_of(rules_.quests.at(id).tasks,[](auto& t){return t.type=="taskobjective";}))
+            pending.insert(id);
+    while (std::erase_if(pending,[&](Key id){
+        for (auto& t:rules_.quests.at(id).tasks) if (t.type=="taskobjective") {
+            auto child=tradeKey(t.name);
+            if (!supported_.contains(child) || pending.contains(child) ||
+                lower(rules_.quests.at(child).id)!=lower(t.name)) return false;
+        }
+        return true;
+    })) {}
+    for (auto id:pending) {
+        supported_.erase(id);
+        blocked_[id]="unresolved-child-objective";
     }
 }
 
@@ -205,11 +296,38 @@ bool Quests::meets(Character const& c, Text expression) {
     return req.either(0) && req.valid && req.input.empty();
 }
 
-bool Quests::available(Character const& c, Key id, std::string const& npc) const {
-    if (!supported_.contains(id) || c.quests.active.contains(id)) return false;
+bool Quests::supportsTask(QuestTask const& task) const { return supported(task,equipment_); }
+
+Text Quests::ruleBlocker(Key id) const {
+    if (!rules_.quests.contains(id)) return "missing-catalog-entry";
+    if (auto it=blocked_.find(id); it!=blocked_.end()) return it->second;
+    return {};
+}
+
+Text Quests::blocker(Character const& c, Key id, std::string const& npc) const {
+    if (auto why=ruleBlocker(id); !why.empty()) return why;
+    if (c.quests.active.contains(id)) return "already-active";
     auto& q = rules_.quests.at(id);
-    return q.offers.contains(lower(npc)) && (q.repeatable || !c.quests.completed.contains(id)) &&
-           levels_.level(c)>=q.level && meets(c,q.requiresAchievement) && room(rules_,c,q.type);
+    if (!q.offers.contains(lower(npc))) return "wrong-giver";
+    if (!q.repeatable && c.quests.completed.contains(id)) return "already-completed";
+    if (levels_.level(c)<q.level) return "level";
+    if (!meets(c,q.requiresAchievement)) return "prerequisite";
+    if (!room(rules_,c,q.type)) return "category-full";
+    return {};
+}
+
+bool Quests::available(Character const& c, Key id, std::string const& npc) const {
+    return blocker(c,id,npc).empty();
+}
+
+bool Quests::event(Character& c, QuestEvent kind, Key target, int count) const {
+    require(target && count>0,"Invalid objective event");
+    if (c.quests.active.empty()) return false;
+    bool advanced=deliver(rules_,c,[&](QuestTask const& task){
+        return eventTarget(task,kind)==target ? count : 0;
+    });
+    if (advanced) settle(c);
+    return advanced;
 }
 
 bool Quests::ready(Character const& c, Key id) const {
@@ -296,6 +414,9 @@ void Quests::settle(Character& c, Key accepting) const {
             for (auto& [idx,count] : p) {
                 auto& t = q.tasks[idx];
                 if (inventoryTask(t.type)) count = std::min(t.quantity,inBag(c,t.definition));
+                if (t.type=="taskequipitem" && t.stay)
+                    count=std::min(t.quantity,static_cast<int>(std::ranges::count_if(c.inventory.worn,
+                        [&](auto& slot){return slot.second.definition==t.definition;})));
             }
             Tree tree(q,p);
             for (std::size_t i=0; i<q.tasks.size(); ++i) {
@@ -309,7 +430,7 @@ void Quests::settle(Character& c, Key accepting) const {
                     continue;
                 }
                 if (t.type=="taskgiveitem") {
-                    try { equipment_.grant(c.inventory,t.definition,t.quantity); }
+                    try { grantQuest(equipment_,c.inventory,t.definition,t.quantity,initialize_); }
                     catch (std::invalid_argument const&) {
                         if (id==accepting) throw;
                         continue;
@@ -317,8 +438,15 @@ void Quests::settle(Character& c, Key accepting) const {
                 } else if (t.type=="taskremoveitem") take(c,t.definition,t.quantity,false);
                 else if (t.type=="taskunlockachievement") c.quests.achievements.insert(t.name);
                 else if (t.type=="tasklockachievement") c.quests.achievements.erase(t.name);
+                else if (t.type=="taskobjective") {
+                    if (!c.quests.completed.contains(tradeKey(t.name))) continue;
+                } else if (t.type=="taskequipitem") {
+                    count=std::min(t.quantity,static_cast<int>(std::ranges::count_if(c.inventory.worn,
+                        [&](auto& slot){return slot.second.definition==t.definition;})));
+                    if (count<t.quantity) continue;
+                }
                 else if (t.type=="taskachievement") {
-                    if (!c.quests.achievements.contains(t.name)) continue;
+                    if (!BundledContent::unlocked(c.quests.achievements,t.name)) continue;
                 } else if (t.type=="taskhavelevel") {
                     auto skill = tradeKey(t.name);
                     int level = t.name.empty() ? levels_.level(c) : c.trades.contains(skill) ? c.trades.at(skill).rank : 0;
@@ -356,7 +484,7 @@ void Quests::complete(Character& c, Key id, std::string const& npc, int territor
     };
     consume(consume,q.tasks.size()-1);
     auto& reward = q.reward;
-    for (auto [definition,n] : reward.items) equipment_.grant(next.inventory,definition,n);
+    for (auto [definition,n] : reward.items) grantQuest(equipment_,next.inventory,definition,n,initialize_);
     require(next.currency<=std::numeric_limits<std::int64_t>::max()-reward.copper,"Quest currency overflow");
     next.currency += reward.copper;
     levels_.award(next,reward.xp,false);
@@ -438,7 +566,7 @@ void Quests::drops(Character& c, std::string const& name, bool gather) {
             std::uniform_int_distribution<int>(1,100)(rng_)<=t.chance) {
             // The kill or gather already succeeded. A full bag cannot erase
             // that event, and no quest item is credited unless it fits.
-            try { equipment_.grant(c.inventory,t.definition,1); }
+            try { grantQuest(equipment_,c.inventory,t.definition,1,initialize_); }
             catch (std::invalid_argument const&) { return 0; }
         }
         return 0;
@@ -450,9 +578,13 @@ void Quests::killed(Character& c, std::string const& base) { drops(c,base,false)
 void Quests::gathered(Character& c, std::string const& resource) { drops(c,resource,true); }
 
 void Quests::crafted(Character& c, std::string const& recipe, int count) const {
-    require(count>0,"Invalid crafting count");
+    require(count>0 && !recipe.empty(),"Invalid crafting event");
+    auto name=lower(recipe);
     deliver(rules_,c,[&](QuestTask const& t){
-        return t.type=="taskcraftrecipe" && t.target==lower(recipe) ? count : 0;
+        if (t.type=="taskcraftmultiplerecipes") return recipeList(t.target,name) ? count : 0;
+        // Refining has the same confirmed crafting completion and exact
+        // CraftingRecipeId target, e.g. Vector_Kiln_Craft -> GypsumOrb.
+        return (t.type=="taskcraftrecipe" || t.type=="taskrefinerecipe") && t.target==name ? count : 0;
     });
     settle(c);
 }

@@ -8,16 +8,23 @@
 #include <set>
 
 namespace everward::db {
+MySqlThread::MySqlThread() {
+    if (!mysql_thread_safe() || mysql_thread_init())
+        throw std::runtime_error("MySQL worker initialization failed");
+}
+
+MySqlThread::~MySqlThread() { mysql_thread_end(); }
+
 namespace {
 // The driver only receives repository SQL. Values still go through binds.
 // Keep the original migration files byte-identical for existing installations.
 std::set<std::string> const characters{
     "everward_characters","everward_items","everward_mastery","everward_vitals","everward_cooldowns",
     "everward_trades","everward_recipes","everward_storage","everward_journals","everward_quests",
-    "everward_quest_tasks","everward_achievements","everward_standing"
+    "everward_quest_tasks","everward_achievements","everward_standing","everward_extensions"
 };
 
-std::string route(std::string const& sql) {
+std::string route(std::string const& sql,bool worldDocuments) {
     std::string result;
     for (std::size_t i=0; i<sql.size();) {
         auto c=sql[i];
@@ -29,7 +36,8 @@ std::string route(std::string const& sql) {
         } else if (sql.compare(i,9,"everward_")==0) {
             auto end=sql.find_first_not_of("abcdefghijklmnopqrstuvwxyz_0123456789",i);
             auto table=sql.substr(i,end-i);
-            if (characters.contains(table)) result+="everward_characters.";
+            if (characters.contains(table) && !(worldDocuments && table=="everward_extensions"))
+                result+="everward_characters.";
             result+=table;
             i+=table.size();
         } else result+=sql[i++];
@@ -89,6 +97,7 @@ public:
 class MySql final : public Driver {
     std::unique_ptr<MYSQL, decltype(&mysql_close)> db_{mysql_init(nullptr), mysql_close};
     bool split_{};
+    bool worldDocuments_{};
 
 public:
     explicit MySql(MySqlOptions const& opt) {
@@ -110,21 +119,40 @@ public:
         verifyOwnership();
     }
     bool mysql() const override { return true; }
+    bool hasExtensions() override {
+        auto tables=query(split_ && !worldDocuments_ ? "SHOW TABLES FROM `everward_characters`" : "SHOW TABLES");
+        for (auto const& row:tables)
+            if (std::get<std::string>(row.at(0))=="everward_extensions") return true;
+        return false;
+    }
     void verifyOwnership() override {
         auto tables=query("SHOW TABLES");
         if (split_) {
-            for (auto const& row:tables)
-                if (characters.contains(std::get<std::string>(row[0])))
+            // The original split tool moves a fixed set of tables. Keep an
+            // existing document table in place, never create two writers.
+            worldDocuments_=false;
+            for (auto const& row:tables) {
+                auto const& table=std::get<std::string>(row[0]);
+                if (table=="everward_extensions") worldDocuments_=true;
+                else if (characters.contains(table))
                     throw std::runtime_error("Migrate character data before enabling split mode");
+            }
             auto other=query("SHOW TABLES FROM `everward_characters`");
             for (auto const& row:other)
-                if (!characters.contains(std::get<std::string>(row[0])))
+                if (!characters.contains(std::get<std::string>(row[0])) ||
+                    (worldDocuments_ && std::get<std::string>(row[0])=="everward_extensions"))
                     throw std::runtime_error("Unexpected table in character schema");
             tables.insert(tables.end(),other.begin(),other.end());
             if (!query("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='everward_characters' "
                        "AND (ENGINE IS NULL OR ENGINE <> 'InnoDB')").empty() ||
                 !query("SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='everward_characters'").empty())
                 throw std::runtime_error("Unexpected character storage");
+            // The split writer inserts a checkpoint receipt in the very same
+            // transaction. Refuse a missing or nontransactional log before
+            // saving. The writer has INSERT only, so inspect metadata.
+            if (query("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='everward_logs' "
+                      "AND TABLE_NAME='checkpoints' AND ENGINE='InnoDB'").size()!=1)
+                throw std::runtime_error("Expected an InnoDB checkpoint log in everward_logs");
         }
         checkTables(tables);
         if (!query("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() "
@@ -133,7 +161,7 @@ public:
             throw std::runtime_error("Expected a dedicated InnoDB schema without triggers");
     }
     void exec(std::string const& sql) override {
-        auto statement = split_ ? route(sql) : sql;
+        auto statement = split_ ? route(sql,worldDocuments_) : sql;
         check(db_.get(), mysql_query(db_.get(), statement.c_str()) != 0);
     }
     Rows query(std::string const& sql) override {
@@ -159,7 +187,7 @@ public:
         return rows;
     }
     std::unique_ptr<Statement> prepare(char const* sql) override {
-        auto statement = split_ ? route(sql) : std::string(sql);
+        auto statement = split_ ? route(sql,worldDocuments_) : std::string(sql);
         return std::make_unique<MySqlStatement>(db_.get(), statement.c_str());
     }
     void checkpoint(std::int64_t tick,std::int64_t revision,std::int64_t count) override {
@@ -177,6 +205,9 @@ std::unique_ptr<Driver> mysql(MySqlOptions const& opts) {
 } // namespace everward::db
 #else
 namespace everward::db {
+MySqlThread::MySqlThread() { throw std::runtime_error("MySQL support was not built"); }
+MySqlThread::~MySqlThread() = default;
+
 std::unique_ptr<Driver> mysql(MySqlOptions const&) {
     throw std::runtime_error("MySQL support was not built");
 }

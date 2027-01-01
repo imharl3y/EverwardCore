@@ -101,6 +101,9 @@ For MySQL, set `EVERWARD_MYSQL_HOST`, `EVERWARD_MYSQL_USER`, `EVERWARD_MYSQL_PAS
 | --- | --- |
 | [Database layout](docs/mysql-world.md) | Checkpoints, character ownership and the four-database configuration |
 | [Client integration](docs/client-world.md) | Local launcher requirements, character selection and session lifecycle |
+| [Player runtime](docs/PLAYER-RUNTIME.md) | Server-side actions, movement and verification notes |
+| [Movement rework](docs/MOVEMENT-REWORK.md) | Movement inputs, collision and known limitations |
+| [Multiplayer design](docs/MULTIPLAYER-PLAN.md) | Historical design for a shared simulation and separate player sessions |
 | [Trade skills](docs/trades.md) | Gathering, fishing, crafting and settlement storage |
 | [Quests](docs/quests.md) | NPC dialogue, objectives, journals and rewards |
 

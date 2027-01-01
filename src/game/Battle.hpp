@@ -3,12 +3,15 @@
 #include "game/Geometry.hpp"
 #include "game/Loot.hpp"
 #include <set>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
 
 namespace everward {
+// Creatures awake at once for each player. Players side by side share theirs.
+inline constexpr std::size_t awakePerPlayer=16;
 
 using CombatId = std::int64_t;
 struct Vitals {
@@ -46,6 +49,16 @@ struct Brain {
     double yaw{};
     Intent mode{};
     CombatId waypoint{}, due{};
+    // Live attack selection. Restored checkpoints without a selection use
+    // the original single strike, never an inferred combo continuation.
+    std::size_t action{},followup{};
+    CombatId began{};
+    // What the finishing move on a fallen player looks like, while it is
+    // shown in place of the attack chosen above.
+    struct Shown {
+        unsigned fragment{},action{};
+        bool operator==(Shown const&) const = default;
+    } finisher{};
     bool operator==(Brain const&) const = default;
 };
 
@@ -69,6 +82,14 @@ struct PopulationState {
     std::map<CombatId,Brain> active;
     std::map<CombatId,Dormant> asleep;
     std::map<CombatId,Bag> bags;
+    // Default state already means a fresh spawn at home. Expired sleepers
+    // must not carry a previous life's cooldown or patrol cursor into it.
+    void expireDormant(CombatId now) {
+        std::erase_if(asleep,[now](auto const& row){
+            auto const& d=row.second;
+            return d.health==0 && d.respawn>0 && d.respawn<=now;
+        });
+    }
     bool operator==(PopulationState const&) const = default;
 };
 

@@ -348,9 +348,13 @@ void Loot::take(Character& c, std::vector<Drop> const& drops) const {
         // Scored equipment has a stack limit of one. Preserve all pre-existing instances.
         auto before = staged.bag;
         rules_->inventory.grant(staged,drop.definition,drop.count);
-        for (auto& [slot,added] : staged.bag)
-            if (!before.contains(slot)) added.score = drop.score;
+        for (auto& [slot,added] : staged.bag) {
+            if (before.contains(slot)) continue;
+            added.score = drop.score;
+            if (initialize_) initialize_(added);
+        }
     }
+    rules_->inventory.validate(staged);
     c.inventory = std::move(staged);
 }
 } // namespace everward

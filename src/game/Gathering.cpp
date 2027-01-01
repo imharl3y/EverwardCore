@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -107,7 +108,63 @@ struct Site {
 Vec3 point(Entity const& e) { return {e.x,e.y,e.z}; }
 double distance(Vec3 a, Vec3 b) { return std::hypot(a.x-b.x,a.y-b.y,a.z-b.z); }
 int draw(int low, int high, std::mt19937& rng) { return std::uniform_int_distribution<int>(low,high)(rng); }
+
+// Only the low node namespace contains physical scene instance IDs.
+// A planted resource, distribution ID or carcass can never stand in for one.
+Scene const* physicalNode(PhysicalMap const* map, Id id) {
+    if (!map || id <= 0 || id >= wild) return nullptr;
+    auto scene = map->scene();
+    return scene && scene->hasHarvestable(id) ? scene : nullptr;
+}
+
+bool occupied(Scene const& scene, Id id, bool depleted, std::vector<Entity> const& bodies) {
+    return std::ranges::any_of(bodies,[&](Entity const& e) {
+        return scene.harvestableOverlaps(id,point(e),depleted);
+    });
+}
 } // namespace
+
+void HarvestCollision::restore(PhysicalMap const* map, WorkState const& work) {
+    if (!map || !map->scene()) return;
+    map->scene()->resetHarvested();
+    for (auto const& [node,due] : work.depleted) {
+        if (node >= wild) break;
+        if (auto scene = physicalNode(map,node)) scene->setHarvested(node,true);
+    }
+}
+
+void HarvestCollision::checkDepletion(World const& world, Id node) {
+    if (auto scene = physicalNode(world.map(),node))
+        check(!occupied(*scene,node,true,world.snapshot()),"Depleted resource would intersect a body");
+}
+
+void HarvestCollision::deplete(World const& world, WorkState& work, Id node, Id ready) {
+    work.depleted[node] = ready;
+    if (auto scene = physicalNode(world.map(),node)) scene->setHarvested(node,true);
+}
+
+void HarvestCollision::regrow(World const& world, WorkState& work) {
+    const auto now = static_cast<Id>(world.tick());
+    std::optional<std::vector<Entity>> bodies;
+    for (auto it = work.depleted.begin(); it != work.depleted.end();) {
+        auto& [node,due] = *it;
+        if (due > now) { ++it; continue; }
+        if (auto scene = physicalNode(world.map(),node)) {
+            // Do not materialize a tree through an actor. Keep the old
+            // shape and its matching client state until the first clear tick.
+            if (!bodies) bodies = world.snapshot();
+            if (occupied(*scene,node,false,*bodies)) {
+                if (now == (std::numeric_limits<Id>::max)())
+                    throw std::overflow_error("Resource clock exhausted");
+                due = now+1;
+                ++it;
+                continue;
+            }
+            scene->setHarvested(node,false);
+        }
+        it = work.depleted.erase(it);
+    }
+}
 
 struct Gathering::Catalog {
     World const& world;
@@ -166,6 +223,24 @@ struct Gathering::Catalog {
             check(rules.emplace(rule.integer(0,1),std::move(r)).second);
         }
         check(!rules.empty());
+        // A matching scene UUID alone does not prove that this gathering
+        // export refers to the same nodes. Check the indexed ID range once,
+        // without scanning the much larger wild distribution.
+        auto scene = world.map() ? world.map()->scene() : nullptr;
+        if (scene && scene->harvestableCount()) {
+            Query sites(db,"SELECT id,rule,x,y,z FROM nodes WHERE id<?");
+            sites.bind(1,wild);
+            std::size_t matches = 0;
+            while (sites.next()) {
+                auto id = sites.id(0,1,wild-1);
+                if (!scene->hasHarvestable(id)) continue;
+                auto site = node(sites);
+                check(!sites.missing(4) && scene->matchesHarvestable(id,site.rule.name,site.position),
+                      "Collision instance differs from gathering node");
+                ++matches;
+            }
+            check(matches == scene->harvestableCount(),"Missing gathering nodes for collision instances");
+        }
         Query skin(db,"SELECT spawn,rule FROM skins");
         while (skin.next()) {
             auto key = skin.integer(1,1);
@@ -188,9 +263,12 @@ struct Gathering::Catalog {
     Site node(Query const& row) const {
         auto id = row.id(0,1,carcass-1);
         auto x = row.number(2,-1e7,1e7), y = row.number(3,-1e7,1e7);
-        auto map = world.map();
-        check(!row.missing(4) || (map && map->terrain().contains(x,y)), "Wild resource requires terrain");
-        double z = row.missing(4) ? map->terrain().height(x,y) : row.number(4,-1e7,1e7);
+        double z;
+        if (row.missing(4)) {
+            auto map = world.map();
+            check(map && map->terrain().contains(x,y), "Wild resource requires terrain");
+            z = map->terrain().height(x,y);
+        } else z = row.number(4,-1e7,1e7);
         return {id,rules.at(row.integer(1,1)),{x,y,z}};
     }
 

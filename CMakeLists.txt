@@ -57,12 +57,17 @@ elseif(EVERWARD_MYSQL_TESTS)
 endif()
 
 add_executable(worldserver src/worldserver/Main.cpp src/worldserver/Snapshot.cpp src/worldserver/Characters.cpp
-               src/worldserver/Session.cpp src/worldserver/Gateway.cpp src/worldserver/PreviewTravel.cpp
+               src/worldserver/Session.cpp src/worldserver/WorldHost.cpp src/worldserver/WorldSaves.cpp
+               src/worldserver/Gateway.cpp src/worldserver/PreviewTravel.cpp
                src/worldserver/ClientCombat.cpp src/worldserver/ClientInventory.cpp src/worldserver/ClientWorld.cpp
                src/worldserver/ClientCraft.cpp src/worldserver/ClientQuests.cpp
                src/worldserver/TradeCommands.cpp src/worldserver/QuestCommands.cpp src/worldserver/QuestImport.cpp)
 target_link_libraries(worldserver PRIVATE everward_database everward_common)
 install(TARGETS worldserver RUNTIME DESTINATION bin)
+if(WIN32 AND CMAKE_CXX_FLAGS MATCHES "EVERWARD_NATIVE_TRANSPORT")
+  add_executable(everward-join src/join/Join.cpp)
+  target_link_libraries(everward-join PRIVATE everward_common)
+endif()
 install(DIRECTORY sql DESTINATION . FILES_MATCHING PATTERN "*.sql")
 install(FILES configs/worldserver.conf DESTINATION configs)
 if(WIN32)

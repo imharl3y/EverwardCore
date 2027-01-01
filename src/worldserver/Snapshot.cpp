@@ -128,6 +128,7 @@ void importProfiles(sqlite3* db, Checkpoint& result, ImportRules const& rules) {
             }
         }
         c.inventory = readInventory(docs["inventory"], docs["loadouts"]);
+        rules.equipment.initializeLegacyTools(c.inventory,docs["inventory"]);
         readProgress(c, docs["tradeskill"], docs["attributes"]);
         if (rules.quests) {
             readQuestProgress(c,docs["objectives"],rules.quests);

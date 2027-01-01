@@ -3,6 +3,7 @@
 #include "game/Character.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <random>
 
@@ -24,10 +25,13 @@ public:
                                          Character const&, std::mt19937&) const;
     void take(Character&, Drop const&) const;
     void take(Character&, std::vector<Drop> const&) const;
+    using InitializeGear=std::function<void(Item&)>;
+    void initializeGear(InitializeGear f) { initialize_=std::move(f); }
 
 private:
     struct Rules;
     std::shared_ptr<Rules const> rules_;
+    InitializeGear initialize_;
 };
 
 } // namespace everward

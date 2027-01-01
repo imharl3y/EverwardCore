@@ -136,7 +136,7 @@ QuestRules::QuestRules(std::filesystem::path const& dir) {
         auto& tasks = quest(r).tasks;
         int parent = r.number(1,1,static_cast<int>(tasks.size())-1);
         auto& children = tasks[static_cast<std::size_t>(parent)].children;
-        check(children.size() == static_cast<std::size_t>(r.number(2,0,4)));
+        check(children.size() == static_cast<std::size_t>(r.number(2,0,19)));
         children.push_back(r.number(3,0,parent-1));
     });
     for (auto& [key,q] : quests) validateTree(q.tasks);

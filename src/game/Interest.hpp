@@ -18,7 +18,7 @@ public:
 private:
     std::int64_t observer_;
     double radius_;
-    std::map<std::int64_t, Entity> visible_;
+    std::vector<Entity> visible_;
 };
 
 } // namespace everward

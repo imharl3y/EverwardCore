@@ -112,12 +112,59 @@ void Characters::validate() const {
         if (accounts_->binding(c.owner) != c.accountRef) deny();
 }
 
-void Characters::login(bool admin) {
+void Characters::login(std::string token) {
+    // A Characters instance belongs to one login. Do not replace a session
+    // while a world or a lease is bound to it.
+    if (token.empty() || !token_.empty()) deny();
+    token_ = std::move(token);
+    authenticate();
+}
+
+void Characters::authenticate(bool admin) {
     if (!accounts_) deny();
     if (token_.empty()) token_ = readToken();
     admin_ |= admin;
-    owner_ = accounts_->authenticate(token_, admin_);
-    binding_ = accounts_->binding(owner_);
+    if (!owner_.empty()) {
+        recheck();
+        return;
+    }
+    auto owner = accounts_->authenticate(token_, admin_);
+    binding_ = accounts_->binding(owner);
+    owner_ = std::move(owner);
+}
+
+std::string Characters::acquireLease() {
+    authenticate();
+    return accounts_->acquireLease(token_);
+}
+
+void Characters::heartbeat(std::string_view lease, bool playing) {
+    if (!accounts_ || owner_.empty()) deny();
+    accounts_->heartbeat(token_, lease, playing);
+}
+
+void Characters::releaseLease(std::string_view lease) {
+    // Revocation must not prevent cleanup of this session's own lease.
+    if (!accounts_ || owner_.empty()) deny();
+    accounts_->releaseLease(token_, lease);
+}
+
+std::vector<NativeCharacter> Characters::nativeRoster(World const& world, std::filesystem::path const& profile) {
+    authenticate();
+    auto roster = readNativeRoster(profile, world, profiles_, Levels(config_.levels), owner_, binding_);
+    recheck();
+    return roster;
+}
+
+Id Characters::selectNative(World const& world, std::filesystem::path const& profile, std::string_view uuid) {
+    // Re-read both the account and the private profile at selection. A
+    // previously displayed row is not a grant of world access.
+    for (auto const& row : nativeRoster(world, profile)) {
+        if (row.uuid != uuid) continue;
+        requirePlayer(row.id);
+        return row.id;
+    }
+    deny();
 }
 
 bool Characters::owns(Character const& c) const {
@@ -126,7 +173,7 @@ bool Characters::owns(Character const& c) const {
 
 void Characters::authorize(Id id) {
     if (auto it = profiles_.find(id); it != profiles_.end()) {
-        if (owner_.empty()) login();
+        if (owner_.empty()) authenticate();
         if (!owns(it->second)) deny();
     }
 }
@@ -143,7 +190,7 @@ void Characters::recheck() const {
 
 void Characters::filter(std::vector<Entity>& rows) {
     if (profiles_.empty()) return;
-    login();
+    authenticate();
     std::erase_if(rows, [&](Entity const& e) {
         auto it = profiles_.find(e.id);
         return it != profiles_.end() && !owns(it->second);
@@ -160,7 +207,7 @@ void Characters::available(std::string_view name, World const& world) const {
 
 bool Characters::execute(World& world, std::string_view action, std::span<char* const> args) {
     if (arity(action) != static_cast<int>(args.size())) throw std::invalid_argument("Invalid character action");
-    login(action == "--grant-item" || action == "--grant-xp");
+    authenticate(action == "--grant-item" || action == "--grant-xp");
     // Private response details are for the invoking console only.
     Logger output({});
     if (action == "--characters") {

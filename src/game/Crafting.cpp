@@ -187,23 +187,103 @@ void consume(std::map<int,Item>& bag, int definition, Size& needed) {
 
 struct Crafting::Book {
     std::map<std::string,Station> stations;
+    std::map<std::string,Vec3> centers;
     std::map<Key,Formula> formulas;
     std::map<Key,Skill> skills;
     std::map<int,Material> items;
+    std::map<Key,int> ingredients;
+    std::map<int,Key> ids;
+    std::map<Key,std::set<int>> usable;
     std::map<std::string,Bucket> rolls;
     std::map<int,Trait> traits;
 
     explicit Book(std::filesystem::path const& directory) {
         readStations(load(directory/"stations.json"));
+        auto buildings=directory/"station-buildings.json";
+        if (std::filesystem::exists(buildings)) readBuildings(load(buildings));
+        auto markers=directory/"station-markers.json";
+        if (std::filesystem::exists(markers)) readStations(load(markers),true);
         readRules(load(directory/"crafting.json"));
     }
 
-    void readStations(Node const& doc) {
+    static std::array<std::uint8_t,16> guid(Node const& asset) {
+        auto const& fields=asset.list();
+        check(fields.size()==2 && fields[0].str().size()==32);
+        std::array<std::uint8_t,16> out;
+        auto data=fields[0].str().data();
+        for (auto& byte:out) {
+            auto [end,ec]=std::from_chars(data,data+2,byte,16);
+            check(ec==std::errc{} && end==data+2);
+            data+=2;
+        }
+        return out;
+    }
+
+    void readBuildings(Node const& doc) {
+        check(doc["format"].n()==1);
+        for (auto const& row:doc["buildings"].list()) {
+            auto it=stations.find(row["id"].str());
+            check(it!=stations.end(),"Unknown station building");
+            auto& station=it->second;
+            check(!station.building && !station.bounds.empty() &&
+                  guid(row["station"])==station.asset && static_cast<Key>(row["station"].list()[1].n())==station.subId &&
+                  std::abs(row["yaw"].number()-station.yaw)<1e-5,"Station building index is stale");
+            auto asset=guid(row["asset"]);
+            Vec3 p{row["x"].number(),row["y"].number(),row["z"].number()};
+            check(asset!=station.asset && asset!=decltype(asset){} &&
+                  std::abs(p.z-station.position.z)<1e-5 &&
+                  row["path"].str().starts_with("slices/structures/crafting/"),"Invalid station building");
+            station.building=Station::Building{asset,static_cast<Key>(row["asset"].list()[1].n()),p};
+        }
+        for (auto const& [id,s]:stations)
+            check(s.bounds.empty() || s.building.has_value(),"Missing station building");
+    }
+
+    void readStations(Node const& doc,bool local=false) {
         check(doc["format"].n() == 1);
+        if (!local && doc.fields.contains("settlements")) {
+            for (auto const& town:doc["settlements"].list()) {
+                if (!town.fields.contains("x") || !town.fields.contains("y")) continue;
+                centers.emplace(town["key"].str(),Vec3{town["x"].number(),town["y"].number(),0});
+            }
+        }
         for (auto& row : doc["stations"].list()) {
             Station s{row["id"].str(),row["type"].str(),row["settlement"].str(),row["tier"].n(),
                       {row["x"].number(),row["y"].number(),row["z"].number()}};
             check(s.settlement.size() == 32 && s.settlement.find_first_not_of("0123456789abcdef") == s.settlement.npos);
+            if (local) {
+                check(s.id.starts_with("local/") && s.tier>0 && !row.fields.contains("fragments"));
+                s.clientPlaced=true;
+                s.label=row["label"].str();
+                check(s.label.size()<=512 && row["tag"].type=="text");
+                s.tag=row["tag"].text;
+                // Later full catalogs take precedence over old marker supplements.
+                if (std::ranges::any_of(stations,[&](auto const& pair) {
+                    auto const& other=pair.second;
+                    return other.settlement==s.settlement && other.type==s.type &&
+                        distance(s.position,other.position)<3;
+                })) continue;
+            } else if (row.fields.contains("fragments")) {
+                s.label=row["label"].str();
+                s.tag=row["tag"].str();
+                s.yaw=row["yaw"].number();
+                check(s.label.size()<=512);
+                s.asset=guid(row["asset"]);
+                s.subId=row["asset"].list()[1].n();
+                std::set<int> used;
+                std::size_t index{};
+                for(auto field:{"gde","structure","position","placement"}) {
+                    auto slot=row["fragments"][field].n(0,65535);
+                    check(used.insert(slot).second);
+                    s.fragments[index++]=static_cast<std::uint16_t>(slot);
+                }
+                for(auto const& bound:row["bounds"].list()) {
+                    auto slot=bound.n(0,65535);
+                    check(used.insert(slot).second);
+                    s.bounds.push_back(static_cast<std::uint16_t>(slot));
+                }
+                check(!s.bounds.empty() && s.bounds.size()<=32);
+            }
             check(stations.emplace(s.id,s).second,"Duplicate crafting station");
         }
         check(!stations.empty());
@@ -242,6 +322,13 @@ struct Crafting::Book {
             check(keyOf(k) > 0 && keyOf(k) < (1u<<20));
             auto& item = items[static_cast<int>(keyOf(k))];
             item.name = row["name"].str();
+            if (row.fields.contains("crc")) {
+                auto const& field=row["crc"];
+                check(field.type=="integer" && std::in_range<Key>(field.integer));
+                auto [it,unique]=ingredients.try_emplace(static_cast<Key>(field.integer),static_cast<int>(keyOf(k)));
+                if (!unique) it->second=0; // ambiguous choices cannot be charged
+                ids.emplace(static_cast<int>(keyOf(k)),static_cast<Key>(field.integer));
+            }
             item.stack = row["stack"].n(1,10000);
             item.tier = row["tier"].n(0,100);
             item.scoreBonus = row["score_bonus"].n();
@@ -331,6 +418,11 @@ struct Crafting::Book {
                 check(!ingredient.choices.empty());
             }
             check(!r.ingredients.empty() && r.ingredients.size() <= 16);
+            for (auto const& site:f.stations) {
+                auto& inputs=usable[tradeKey(site.first)];
+                for (auto const& ingredient:r.ingredients)
+                    inputs.insert(ingredient.choices.begin(),ingredient.choices.end());
+            }
         }
         check(!formulas.empty());
     }
@@ -397,6 +489,23 @@ struct Crafting::Book {
 
 Crafting::Crafting(std::filesystem::path const& dir) : book_(std::make_shared<Book>(dir)) {}
 
+std::string Crafting::campStands(std::uint64_t id,int tier,Vec3 at) {
+    check(tier>=1 && tier<=5,"Invalid camp tier");
+    auto name=campName(id);
+    camps_.insert_or_assign(name,Station{name,"camp","",tier,at});
+    return name;
+}
+
+Station const* Crafting::camp(std::uint64_t id) const {
+    auto it=camps_.find(campName(id));
+    return it==camps_.end() ? nullptr : &it->second;
+}
+
+Station const& Crafting::place(std::string const& station) const {
+    auto it=camps_.find(station);
+    return it==camps_.end() ? get(book_->stations,station) : it->second;
+}
+
 std::vector<Station> Crafting::nearby(Vec3 origin, double radius) const {
     check(std::isfinite(radius) && radius > 0 && std::isfinite(distance(origin,{})), "Invalid station query");
     std::vector<Station> found;
@@ -408,19 +517,107 @@ std::vector<Station> Crafting::nearby(Vec3 origin, double radius) const {
     return found;
 }
 
+// Subscribe to a town as a group. A player at one end of Dunwood can
+// already see its far benches, over 140 m from the town marker. Keep
+// entry/exit hysteresis at the group boundary, including on elevated decks.
+std::vector<Station> Crafting::stationView(Vec3 origin,std::set<std::string> const& active) const {
+    std::set<std::string> visible;
+    auto consider=[&](auto const& key,Vec3 point) {
+        if (std::hypot(origin.x-point.x,origin.y-point.y)<=(active.contains(key)?120.:100.))
+            visible.insert(key);
+    };
+    for (auto& [key,point]:book_->centers) consider(key,point);
+    for (auto& [id,s]:book_->stations)
+        if (s.clientPlaced || !s.bounds.empty()) consider(s.settlement,s.position);
+    std::vector<Station> result;
+    for (auto& [id,s]:book_->stations)
+        if (visible.contains(s.settlement) && (s.clientPlaced || !s.bounds.empty())) result.push_back(s);
+    std::stable_sort(result.begin(),result.end(),[&](auto const& a,auto const& b){
+        return distance(origin,a.position)<distance(origin,b.position);
+    });
+    return result;
+}
+
+Station const* Crafting::placedStation(Vec3 origin,std::string_view label) const {
+    if (label.empty()) return nullptr;
+    Station const* match=nullptr;
+    for (auto& [id,s]:book_->stations) {
+        if (!s.clientPlaced || s.label!=label || !inReach(origin,id)) continue;
+        if (match) return nullptr;
+        match=&s;
+    }
+    return match;
+}
+
 std::vector<Key> Crafting::recipes(std::string const& station) const {
-    auto& place = get(book_->stations,station);
+    auto& site = place(station);
     std::vector<Key> ids;
-    for (auto& [key,f] : book_->formulas) if (f.accepts(place)) ids.push_back(key);
+    for (auto& [key,f] : book_->formulas) if (f.accepts(site)) ids.push_back(key);
     return ids;
 }
 
 Recipe const& Crafting::recipe(Key id) const { return get(book_->formulas,id).info; }
 
 bool Crafting::inReach(Vec3 origin, std::string const& station) const {
-    return distance(origin,get(book_->stations,station).position) <= 10;
+    // Its owner may pack a camp up while somebody else works at it.
+    if (station.starts_with("camp/") && !camps_.contains(station)) return false;
+    return distance(origin,place(station).position) <= 10;
 }
 std::string const& Crafting::itemName(int definition) const { return get(book_->items,definition).name; }
+
+Crafting::Stock Crafting::stock(Character const& c,std::string const& town,Key stationType) const {
+    Stock result;
+    auto shed=c.storage.find(town);
+    if (shed==c.storage.end()) return result;
+    auto filter=book_->usable.find(stationType);
+    std::map<Key,std::size_t> positions;
+    for (auto const& [slot,item]:shed->second) {
+        if (filter!=book_->usable.end() && !filter->second.contains(item.definition)) continue;
+        auto id=book_->ids.find(item.definition);
+        if (id==book_->ids.end() || !book_->ingredients.at(id->second)) continue;
+        auto [index,first]=positions.try_emplace(id->second,result.size());
+        if (first) result.emplace_back(id->second,0);
+        auto& count=result[index->second].second;
+        check(item.count>0 && static_cast<Key>(item.count)<=UINT32_MAX-count);
+        count+=static_cast<Key>(item.count);
+    }
+    return result;
+}
+
+CraftOrder Crafting::decodeOrder(std::span<std::uint8_t const> args) const {
+    auto read=[&](unsigned n) {
+        check(args.size()>=n,"Short crafting order");
+        Key value{};
+        for (auto b:args.first(n)) value=(value<<8)|b;
+        args=args.subspan(n);
+        return value;
+    };
+    CraftOrder order;
+    order.recipe=read(4);
+    auto const& formula=recipe(order.recipe);
+    auto quantity=read(4);
+    check(quantity && quantity<=10000);
+    order.quantity=static_cast<int>(quantity);
+    read(4); read(2); // the book sets cost and score
+    // Both lengths have a single-byte canonical VLQ. The model cannot
+    // honour custom perk selection, so never charge for an altered order.
+    check(read(1)==0,"Unsupported crafting perk choice");
+    read(1);
+    auto count=read(1);
+    check(count<=7 && args.size()==count*9);
+    order.choices.resize(formula.ingredients.size());
+    for (Key i=0;i<count;++i) {
+        read(1); read(4);
+        auto crc=read(4);
+        if (!crc) continue;
+        check(i<order.choices.size());
+        auto choice=get(book_->ingredients,crc);
+        check(choice && std::ranges::find(formula.ingredients[i].choices,choice)!=formula.ingredients[i].choices.end(),
+              "Unknown or incorrect material");
+        order.choices[i]=choice;
+    }
+    return order;
+}
 
 void Crafting::read(Character& c, std::string const& json) const {
     if (json.empty()) return;
@@ -450,8 +647,8 @@ CraftResult Crafting::plan(Character& c, Vec3 origin, std::string const& station
                             Size epochSeconds, std::mt19937* rng) const {
     auto& f = get(book_->formulas,id);
     auto& r = f.info;
-    auto& place = get(book_->stations,station);
-    check(f.accepts(place),"Incorrect station type or tier");
+    auto& site = place(station);
+    check(f.accepts(site),"Incorrect station type or tier");
     check(inReach(origin,station),"Station out of reach");
     check(quantity >= 1 && quantity <= 10000 && epochSeconds >= 0,"Invalid quantity or clock");
     check(choices.empty() || choices.size() == r.ingredients.size(),"Choose one item per ingredient");
@@ -487,7 +684,7 @@ CraftResult Crafting::plan(Character& c, Vec3 origin, std::string const& station
         units += count;
     }
     auto& bag = next.inventory.bag;
-    auto shed = next.storage.find(place.settlement);
+    auto shed = next.storage.find(site.settlement);
     for (auto& [definition,needed] : needs) {
         consume(bag,definition,needed);
         if (needed && shed != next.storage.end()) consume(shed->second,definition,needed);

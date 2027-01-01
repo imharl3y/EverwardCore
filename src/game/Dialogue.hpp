@@ -29,6 +29,8 @@ public:
     [[nodiscard]] std::string const& population() const { return population_; }
     [[nodiscard]] std::vector<Speaker> nearby(Vec3, double radius) const;
     [[nodiscard]] Speaker const& require(Vec3, std::string const& npc) const;
+    [[nodiscard]] bool placed(std::string const& npc) const { return placed_.contains(npc); }
+    [[nodiscard]] bool definesTopic(std::string const& npc,std::uint32_t topic) const;
     [[nodiscard]] Conversation view(Character const&, int level, Quests const&, Vec3, std::string const& npc) const;
     Topic choose(Character&, int level, Quests const&, Vec3, std::string const& npc, std::string const& topic) const;
 
@@ -46,6 +48,7 @@ private:
         std::set<std::uint32_t> offers;
     };
     std::string population_;
+    std::set<std::string> placed_;
     std::map<int,Speaker> speakers_;
     std::map<int,State> states_;
 };

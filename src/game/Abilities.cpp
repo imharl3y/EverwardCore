@@ -65,6 +65,75 @@ void read(sqlite3* db, char const* sql, auto consume) {
 
 } // namespace
 
+bool ContactShape::contains(double along, double across, double dz) const {
+    double x=along-ahead;
+    switch (kind) {
+    case Kind::shield:
+        // No skeletal pose on the server. Constrain the shield to the
+        // forward line within its authored radius. Combat caps 3D reach.
+        return x>=0 && std::hypot(across,dz)<=radius;
+    case Kind::hook:
+        return x>=0 && std::hypot(x,across,dz)<=length && std::hypot(across,dz)<=radius;
+    case Kind::box:
+        return std::abs(x)<=length/2 && std::abs(across)<=radius && std::abs(dz)<=halfHeight;
+    case Kind::sphere:
+        return std::hypot(x,across,dz)<=radius;
+    case Kind::capsule:
+        return std::hypot(std::max(0.,std::abs(x)-length/2),across,dz)<=radius;
+    }
+    return false;
+}
+
+// Supplemental shapes cannot introduce new attacks or bypass the selected
+// rank. Attach only to the matching direct hit in a compiled plan.
+void Abilities::bindContacts(sqlite3* db) {
+    read(db, "SELECT * FROM client_contacts",
+        [&](sqlite3_stmt* row, auto const& name, auto const& upgrades) {
+            constexpr std::string_view columns[]{"name","upgrades","delay","kind","ahead","length",
+                                                  "radius","half_height","weapon","duration"};
+            int count=sqlite3_column_count(row);
+            check(count==9 || count==10);
+            for (int i=0; i<count; ++i) {
+                auto column=sqlite3_column_name(row,i);
+                check(column && columns[i]==column);
+            }
+            int duration=count==10 ? integer(row,9,9) : 1;
+            auto delay=integer(row,2,108000);
+            auto kind=text(row,3);
+            ContactShape shape;
+            if (kind=="box") shape.kind=ContactShape::Kind::box;
+            else if (kind=="sphere") shape.kind=ContactShape::Kind::sphere;
+            else if (kind=="capsule") shape.kind=ContactShape::Kind::capsule;
+            else if (kind=="hook") shape.kind=ContactShape::Kind::hook;
+            else if (kind=="shield") shape.kind=ContactShape::Kind::shield;
+            else check(false);
+            shape.ahead=number(row,4,100);
+            shape.length=number(row,5,100);
+            shape.radius=number(row,6,100);
+            shape.halfHeight=number(row,7,100);
+            shape.weapon=integer(row,8,1)!=0;
+            check(shape.radius>0 && (kind!="box" || (shape.length>0 && shape.halfHeight>0)));
+            if (kind=="shield") {
+                check(!shape.weapon && !shape.ahead && !shape.length && !shape.halfHeight &&
+                      ((name=="ability_sword_bash" && delay==10 && duration==1 && shape.radius==.75) ||
+                       (name=="ability_sword_rush" && delay==16 && duration==9 && shape.radius==.70)));
+            } else check(duration==1);
+            if (kind=="hook") {
+                bool extended=std::ranges::find(upgrades,"Upgrade_Greataxe_Reap_RngInc")!=upgrades.end();
+                check(name=="ability_greataxe_reap" && !shape.weapon && shape.ahead==0 &&
+                      shape.length==(extended?8:5));
+            }
+            if (!rules_.contains(name) || !rules_.at(name).contains(upgrades)) return;
+            auto& plan=rules_.at(name).at(upgrades);
+            for (auto& hit : plan.hits) if (hit.delayTicks==delay && hit.speed==0) {
+                if (kind=="shield") check(plan.shield && hit.contacts.empty());
+                hit.activeTicks=duration;
+                check(hit.contacts.size()<16);
+                hit.contacts.push_back(shape);
+            }
+        });
+}
+
 int AbilityHit::travelTicks(double distance) const {
     check(std::isfinite(distance) && distance >= 0);
     if (speed == 0) return 0;

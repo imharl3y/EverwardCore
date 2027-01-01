@@ -1,5 +1,6 @@
 #include "worldserver/ClientInventory.hpp"
 #include "worldserver/Gateway.hpp"
+#include "worldserver/QuestCommands.hpp"
 #include "game/Trades.hpp"
 #ifdef EVERWARD_WINSQLITE
 #include <winsqlite/winsqlite3.h>
@@ -141,21 +142,25 @@ void progression(sqlite3* db, Character const& c, Combat const& combat) {
 
 struct Metadata {
     int handle{-1}, slot{-1}, code{17};
-    Id durability{}, stamp{};
+    Id stamp{};
     std::string gems{"[0,0,0,0]"}, skin{"[0,0,0,0]"};
 };
 
 // Recreate the host's application document for login. Keep only auxiliary
 // appearance fields from the same instance. Missing bag slots stay empty.
-std::string itemDocument(Item const& item, int slot, Metadata const& meta, Id& stamp) {
+std::string itemDocument(Item const& item, int slot, Metadata const& meta, Id& stamp, EquipmentRules const& rules) {
     std::ostringstream out;
     out.imbue(std::locale::classic());
     int code = slot<0 ? 17 : (meta.slot==slot ? meta.code : 5);
+    // The packed field is the maximum. The first vector entry is the
+    // current value, including after the item spent time outside the bag.
+    auto maximum=rules.durabilityLimit(item);
     auto packed = ((((static_cast<Id>(item.count)*64+code)*502+(slot<0?501:slot))*1048576+
-                   item.definition)*8001)+item.durability;
-    out << R"({"packed":)" << packed << R"(,"e8001":)" << item.durability << R"(,"f20":)" << item.definition
+                   item.definition)*8001)+maximum;
+    out << R"({"packed":)" << packed << R"(,"e8001":)" << maximum << R"(,"f20":)" << item.definition
         << R"(,"c502":)" << slot << R"(,"b6":)" << code << R"(,"top":)" << item.count
-        << R"(,"v":[)" << meta.durability << ',' << (slot>=0 && slot!=meta.slot ? ++stamp : meta.stamp)
+        << R"(,"v":[)" << item.durability
+        << ',' << (slot>=0 && slot!=meta.slot ? ++stamp : meta.stamp)
         << ',' << item.score;
     for (auto perk : item.perks) out << ',' << perk;
     out << R"(],"b":)" << meta.gems << R"(,"instance":")" << item.instance
@@ -163,7 +168,7 @@ std::string itemDocument(Item const& item, int slot, Metadata const& meta, Id& s
     return out.str();
 }
 
-void equipment(sqlite3* db, Character const& c) {
+void equipment(sqlite3* db, Character const& c, EquipmentRules const& rules) {
     std::map<std::string,Metadata> metadata;
     std::set<int> taken;
     Id stamp{},seq{};
@@ -181,7 +186,7 @@ void equipment(sqlite3* db, Character const& c) {
             raw AS (SELECT key AS slot,-1 AS handle,value AS it FROM doc,json_each(data,'$.bag')
                 UNION ALL SELECT -1,CAST(key AS INTEGER),value FROM doc,json_each(data,'$.owned'))
             SELECT json_extract(it,'$.instance'),handle,slot,json_extract(it,'$.b6'),
-                json_extract(it,'$.v[0]'),json_extract(it,'$.v[1]'),json_extract(it,'$.b'),json_extract(it,'$.xb')
+                json_extract(it,'$.v[1]'),json_extract(it,'$.b'),json_extract(it,'$.xb')
             FROM raw WHERE json_extract(it,'$.top')>0
         )sql");
         rows.integer(1,c.id);
@@ -190,10 +195,9 @@ void equipment(sqlite3* db, Character const& c) {
             meta.handle=static_cast<int>(rows.number(1));
             meta.slot=static_cast<int>(rows.number(2));
             meta.code=static_cast<int>(rows.number(3));
-            meta.durability=rows.number(4);
-            meta.stamp=rows.number(5);
-            if (rows.type(6)==SQLITE_TEXT) meta.gems=rows.text(6);
-            if (rows.type(7)==SQLITE_TEXT) meta.skin=rows.text(7);
+            meta.stamp=rows.number(4);
+            if (rows.type(5)==SQLITE_TEXT) meta.gems=rows.text(5);
+            if (rows.type(6)==SQLITE_TEXT) meta.skin=rows.text(6);
             if (meta.handle>=0) taken.insert(meta.handle);
             stamp=std::max(stamp,meta.stamp);
         }
@@ -220,16 +224,16 @@ void equipment(sqlite3* db, Character const& c) {
     refs+=']';
     std::string owned="{", bag="[";
     for (auto const& [handle,item] : handles)
-        add(owned,handle,itemDocument(*item,-1,metadata[item->instance],stamp));
+        add(owned,handle,itemDocument(*item,-1,metadata[item->instance],stamp,rules));
     Item blank{"00000000-0000-0000-0000-000000000000"};
     int next=0;
     for (auto const& [slot,item] : c.inventory.bag) {
         while (next<slot) {
             if (next++) bag+=',';
-            bag+=itemDocument(blank,-1,Metadata{},stamp);
+            bag+=itemDocument(blank,-1,Metadata{},stamp,rules);
         }
         if (next++) bag+=',';
-        bag+=itemDocument(item,slot,metadata[item.instance],stamp);
+        bag+=itemDocument(item,slot,metadata[item.instance],stamp,rules);
     }
     // The host migrates unmarked documents from legacy item numbering.
     // Native item definitions already use the current catalog.
@@ -300,7 +304,8 @@ SELECT json_object('currency',json_extract(inv,'$.currency'),
           'points',json_extract(points,'$[1]'))) FROM
           (SELECT CAST(j.key AS INTEGER) skill,j.value points FROM json_each(skills,'$.progress') j ORDER BY skill)),
     (SELECT min(json_extract(ref,'$[0]')) FROM slots WHERE idx=0 AND json_extract(ref,'$[0]') IN (24,25)),
-    json_extract(inv,'$.currency'),coalesce(json_extract(skills,'$.xp.experiencePoints'),0)
+    json_extract(inv,'$.currency'),coalesce(json_extract(skills,'$.xp.experiencePoints'),0),
+    json_extract(docs.sets,'$.nativeWeaponSlot')
 FROM docs
 )sql";
 
@@ -514,7 +519,7 @@ std::string items(Character& c, Gateway& e, std::string_view action, Fields cons
 
 } // namespace
 
-std::string ClientInventory::summary(int slot, Item const& item) {
+std::string ClientInventory::summary(int slot, Item const& item, EquipmentRules const& rules) {
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << R"({"slot":)" << slot << R"(,"instance":")" << item.instance
@@ -525,12 +530,12 @@ std::string ClientInventory::summary(int slot, Item const& item) {
         out << '"' << k << "\":";
         first=false;
     };
-    if (item.durability) { field("e8001"); out << item.durability; }
+    if (auto maximum=rules.durabilityLimit(item)) { field("e8001"); out << maximum; }
     if (item.flags) { field("tail"); out << item.flags; }
     if (item.x32) { field("x32"); out << item.x32; }
-    if (item.score || std::ranges::any_of(item.perks,[](int n){return n!=0;})) {
+    if (item.durability || item.score || std::ranges::any_of(item.perks,[](int n){return n!=0;})) {
         field("v");
-        out << "[0,0," << item.score;
+        out << '[' << item.durability << ",0," << item.score;
         for (int perk : item.perks) out << ',' << perk;
         out << ']';
     }
@@ -538,11 +543,30 @@ std::string ClientInventory::summary(int slot, Item const& item) {
 }
 
 void ClientInventory::refresh(sqlite3* db, Gateway& engine, Presentation& result) {
-    auto const& c=engine.state.profiles.at(engine.id);
+    auto& c=engine.state.profiles.at(engine.id);
+    if (!cache_) {
+        if (engine.disposable || engine.publishProfile) {
+            Row imported(db,"SELECT data FROM character_state WHERE character_id=?1 AND system='inventory'");
+            imported.integer(1,c.id);
+            if (imported.next())
+                engine.trades.storage().equipment().markUnsetCondition(c.inventory,imported.text(0));
+        }
+        Row original(db,R"sql(
+            SELECT data FROM character_state WHERE character_id=?1 AND system='inventory'
+            AND NOT EXISTS(SELECT 1 FROM character_state WHERE character_id=?1 AND system='native_tool_import')
+        )sql");
+        original.integer(1,c.id);
+        if (original.next()) {
+            auto const& rules=engine.trades.storage().equipment();
+            rules.initializeLegacyTools(c.inventory,original.text(0));
+            store(db,c.id,"native_tool_import",R"({"version":1})");
+        }
+    }
     bool itemsChanged=!cache_ || cache_->currency!=c.currency || cache_->inventory!=c.inventory;
     bool progressChanged=!cache_ || cache_->xp!=c.xp || cache_->rested!=c.rested || cache_->quests.azoth!=c.quests.azoth ||
         cache_->spent!=c.spent || cache_->reset!=c.reset || cache_->mastery!=c.mastery || cache_->trades!=c.trades;
-    if (!itemsChanged && !progressChanged) return;
+    bool bonusChanged=!cache_ || cache_->foodBonus!=c.foodBonus;
+    if (!itemsChanged && !progressChanged && !bonusChanged) return;
     if (!cache_) {
         // A fresh private queue can lack some or all display documents. Seed
         // just the missing ones before preserving metadata from existing ones.
@@ -556,11 +580,16 @@ void ClientInventory::refresh(sqlite3* db, Gateway& engine, Presentation& result
         initialize.integer(1,c.id);
         check(!initialize.next());
     }
-    if (itemsChanged) equipment(db,c);
+    if (itemsChanged) equipment(db,c,engine.trades.storage().equipment());
     if (progressChanged) progression(db,c,engine.combat);
     Row gear(db,equipmentSql);
     gear.integer(1,engine.id);
     check(gear.next() && gear.number(5)==c.xp && gear.number(4)==c.currency);
+    if (!cache_ && gear.type(6)==SQLITE_INTEGER) {
+        auto saved=gear.number(6);
+        if ((saved==24 || saved==25) && c.inventory.worn.contains(static_cast<int>(saved)))
+            result.hand=std::to_string(saved);
+    }
     if (!(result.hand=="24" && c.inventory.worn.contains(24)) &&
         !(result.hand=="25" && c.inventory.worn.contains(25)))
         result.hand=gear.type(3)==SQLITE_NULL?"null":gear.text(3);
@@ -569,6 +598,7 @@ void ClientInventory::refresh(sqlite3* db, Gateway& engine, Presentation& result
         R"(,"progress":)"+progress(c,engine.combat);
     check(!gear.next());
     if (!cache_) cache_.emplace();
+    cache_->foodBonus=c.foodBonus;
     if (itemsChanged) {
         cache_->inventory=c.inventory;
         cache_->currency=c.currency;
@@ -633,7 +663,9 @@ std::string ClientInventory::consume(sqlite3* db, Gateway& engine, std::string c
     if (ticks) waits_.insert_or_assign(group,Use{item.definition,tick,tick+ticks,v.deaths});
     v.health=health;
     v.mana=mana;
+    auto used=item.definition;
     if (!--item.count) inv.worn.erase(slot);
+    if (engine.quests) engine.quests->journal().event(engine.state.profiles.at(engine.id),QuestEvent::ItemUsed,used);
     return out.str();
 }
 
@@ -678,6 +710,7 @@ std::optional<std::string> ClientInventory::order(sqlite3* db, Gateway& engine, 
                 reply=salvage(db,next,data,action=="salvage-class");
             else reply=items(next,engine,action,data,value);
         }
+        if (engine.quests && !next.quests.active.empty()) engine.quests->journal().refresh(next);
         levels.validate(next);
         validateCharacter(next);
         engine.combat.mastery().validate(next);

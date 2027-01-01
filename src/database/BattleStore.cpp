@@ -1,5 +1,6 @@
 #include "database/BattleStore.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <set>
@@ -98,7 +99,7 @@ void checkPopulation(Battle const& battle, PopulationState const& previous, std:
         require(p == PopulationState{});
         return;
     }
-    require(validUuid(p.catalog) && validUuid(p.loot) && p.nextBag > 0 && p.active.size() <= 16);
+    require(validUuid(p.catalog) && validUuid(p.loot) && p.nextBag > 0 && p.active.size() <= awakePerPlayer*std::max<std::size_t>(1,p.participants.size()));
     for (auto id : p.participants) require(battle.players.contains(id));
     for (auto id : ids) require(id < spawnBase || p.active.contains(id));
     for (auto& [id,b] : p.active) {
@@ -248,6 +249,10 @@ void writeBattle(Driver& db, Profiles const& old, Battle const& previous, Checkp
     auto const& state = save.battle;
     if (previous == state) return;
     writePopulation(db,previous.population,state.population);
+    // A change to the streamed population or gathering state alone does
+    // not change any of the combat tables below.
+    if (previous.players==state.players && previous.enemies==state.enemies &&
+        previous.pending==state.pending) return;
     // The caller holds the same revision lock and transaction as the world,
     // inventory and XP writes. No strike may be credited twice after a restart.
     db.exec("DELETE FROM everward_impacts");

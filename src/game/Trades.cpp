@@ -1,4 +1,5 @@
 #include "game/Trades.hpp"
+#include "game/ShedTransport.hpp"
 #include "game/Quests.hpp"
 
 #include <algorithm>
@@ -33,6 +34,7 @@ void Trades::sync() {
     }
     for (auto& [id,j] : w.jobs)
         if (j.fishing) fishing().validate(characters_.at(id),j.x,j.y,planned(j));
+    HarvestCollision::restore(world_.map(),w);
 }
 
 Fishing const& Trades::fishing() const {
@@ -98,6 +100,7 @@ void Trades::publish(Character&& next, std::uint32_t skill, Id xp, std::string c
     auto before = combat_.maximum(id);
     characters_.at(id) = std::move(next);
     combat_.resize(id,before);
+    ++completedChanges_;
 }
 
 CraftResult Trades::craft(Id id, std::string const& station, std::uint32_t recipe, int quantity,
@@ -114,16 +117,22 @@ CraftResult Trades::craft(Id id, std::string const& station, std::uint32_t recip
     return result;
 }
 
-void Trades::transfer(Id id, bool deposit, std::string const& town, int slot, int count, std::string const& uuid) {
+void Trades::transfer(Id id, bool deposit, std::string const& town, int slot, int count, std::string const& uuid,
+                      ShedTransport const* session) {
     combat_.requireAlive(id);
     requireIdle(id);
     auto& c = characters_.at(id);
     if (deposit && quests_ && c.inventory.bag.contains(slot))
         check(!quests_->rules().missionItems.contains(c.inventory.bag.at(slot).definition),
               "Quest items must remain in the bag");
-    if (deposit) storage_.deposit(c,position(id),town,slot,count,uuid);
+    if (session) {
+        check(session->shown()==town,"Storage selection changed");
+        storage_.transfer(c,position(id),*session,deposit,slot,count,uuid);
+    }
+    else if (deposit) storage_.deposit(c,position(id),town,slot,count,uuid);
     else storage_.withdraw(c,position(id),town,slot,count,uuid);
     if (quests_) quests_->refresh(c);
+    ++completedChanges_;
 }
 
 void Trades::finish(Id id, WorkOrder const& j) {
@@ -135,10 +144,11 @@ void Trades::finish(Id id, WorkOrder const& j) {
     } else {
         auto r = gathering_.finish(next,j.node,j.tool,random_);
         check(r.regrowTick > static_cast<Id>(world_.tick()),"Resource no longer available");
+        HarvestCollision::checkDepletion(world_,j.node);
         if (quests_ && !next.quests.active.empty())
             quests_->gathered(next,r.source);
         publish(std::move(next),r.skill,r.xp,r.event);
-        battle_.work.depleted[j.node] = r.regrowTick;
+        HarvestCollision::deplete(world_,battle_.work,j.node,r.regrowTick);
         emit_("trade.gathered","id="+to_string(id)+" node="+to_string(j.node)+" xp="+to_string(r.xp)+
               " ready="+to_string(r.regrowTick));
         lastGather_.insert_or_assign(id,std::move(r));
@@ -148,7 +158,7 @@ void Trades::finish(Id id, WorkOrder const& j) {
 void Trades::tick() {
     auto now = static_cast<Id>(world_.tick());
     auto& w = battle_.work;
-    std::erase_if(w.depleted,[now](auto const& entry){ return entry.second <= now; });
+    HarvestCollision::regrow(world_,w);
     for (auto it = w.jobs.begin(); it != w.jobs.end();) {
         auto& [id,job] = *it;
         if (!battle_.population.participants.contains(id) || battle_.players.at(id).health<=0 ||
